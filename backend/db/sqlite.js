@@ -1,0 +1,751 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { DatabaseSync } = require('node:sqlite');
+const { hashPassword } = require('../utils/security');
+const { buatIdPengguna, ambilField } = require('../utils/helpers');
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS pengguna (
+  id              TEXT PRIMARY KEY,
+  nama            TEXT NOT NULL,
+  nim             TEXT,
+  email           TEXT NOT NULL UNIQUE,
+  password_hash   TEXT NOT NULL,
+  peran           TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  dibuat          TEXT,
+  terakhir_masuk  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dokumen (
+  id                     TEXT PRIMARY KEY,
+  created_at             TEXT NOT NULL,
+  status_pemeriksaan     TEXT NOT NULL,
+  pesan_status           TEXT,
+  waktu_mulai            TEXT,
+  waktu_selesai          TEXT,
+  user_id                TEXT,
+  user_email             TEXT,
+  nim                    TEXT,
+  nama                   TEXT,
+  judul                  TEXT,
+  jenis_dokumen          TEXT,
+  berkas_nama_asli       TEXT,
+  berkas_nama_tersimpan  TEXT,
+  berkas_ekstensi        TEXT,
+  berkas_mime            TEXT,
+  berkas_ukuran_byte     INTEGER,
+  berkas_ukuran          TEXT,
+  teks_format            TEXT,
+  teks_karakter          INTEGER,
+  teks_kata              INTEGER,
+  teks_halaman           INTEGER,
+  teks_cuplikan          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS hasil_analisis (
+  dokumen_id         TEXT PRIMARY KEY REFERENCES dokumen(id) ON DELETE CASCADE,
+  skor               INTEGER,
+  klasifikasi        TEXT,
+  analysis_engine    TEXT,
+  llm_mode           TEXT,
+  llm_model          TEXT,
+  llm_endpoint_host  TEXT,
+  llm_json_mode      TEXT,
+  llm_percobaan      INTEGER,
+  llm_durasi_ms      INTEGER,
+  llm_kata_terkirim  INTEGER,
+  llm_dipotong       INTEGER,
+  llm_bagian         INTEGER,
+  llm_koreksi        INTEGER,
+  llm_token_json     TEXT,
+  llm_peringatan     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS struktur_dokumen (
+  dokumen_id  TEXT NOT NULL REFERENCES dokumen(id) ON DELETE CASCADE,
+  bagian      TEXT NOT NULL,
+  terdeteksi  INTEGER NOT NULL,
+  PRIMARY KEY (dokumen_id, bagian)
+);
+
+CREATE TABLE IF NOT EXISTS flagged_passages (
+  dokumen_id            TEXT NOT NULL REFERENCES dokumen(id) ON DELETE CASCADE,
+  urutan                INTEGER NOT NULL,
+  teks                  TEXT NOT NULL,
+  similarity_percentage INTEGER,
+  source_reference      TEXT,
+  PRIMARY KEY (dokumen_id, urutan)
+);
+
+CREATE TABLE IF NOT EXISTS ai_config (
+  id                INTEGER PRIMARY KEY CHECK (id = 1),
+  aktif             INTEGER NOT NULL DEFAULT 0,
+  penyedia          TEXT,
+  model             TEXT,
+  endpoint          TEXT,
+  api_key           TEXT,
+  suhu              REAL,
+  max_token         INTEGER,
+  timeout           INTEGER,
+  ambang_tinggi     INTEGER,
+  ambang_sedang     INTEGER,
+  maks_ukuran       INTEGER,
+  simpan_riwayat    INTEGER,
+  tampil_sumber     INTEGER,
+  koreksi_otomatis  INTEGER,
+  diperbarui        TEXT,
+  diperbarui_oleh   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  token_hash  TEXT PRIMARY KEY,
+  exp         INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dokumen_user_id ON dokumen(user_id);
+CREATE INDEX IF NOT EXISTS idx_dokumen_created_at ON dokumen(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dokumen_nim ON dokumen(nim);
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(exp);
+`;
+
+function bacaJsonAman(jalur, bawaan) {
+  try {
+    if (!fs.existsSync(jalur)) return bawaan;
+    const isi = fs.readFileSync(jalur, 'utf8').trim();
+    if (!isi) return bawaan;
+    const parsed = JSON.parse(isi);
+    return parsed === null || parsed === undefined ? bawaan : parsed;
+  } catch {
+    return bawaan;
+  }
+}
+
+function parseJsonOrNull(str) {
+  if (!str) return null;
+  try {
+    return JSON.parse(str);
+  } catch {
+    return null;
+  }
+}
+
+function toPlainUser(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    nama: row.nama,
+    nim: row.nim || null,
+    email: row.email,
+    password_hash: row.password_hash,
+    peran: row.peran,
+    status: row.status,
+    dibuat: row.dibuat || null,
+    terakhir_masuk: row.terakhir_masuk || null,
+  };
+}
+
+function toPlainAiConfig(row) {
+  if (!row) return null;
+  return {
+    aktif: Boolean(row.aktif),
+    penyedia: row.penyedia || '',
+    model: row.model || '',
+    endpoint: row.endpoint || '',
+    apiKey: row.api_key || '',
+    suhu: row.suhu,
+    maxToken: row.max_token,
+    timeout: row.timeout,
+    ambangTinggi: row.ambang_tinggi,
+    ambangSedang: row.ambang_sedang,
+    maksUkuran: row.maks_ukuran,
+    simpanRiwayat: row.simpan_riwayat !== 0,
+    tampilSumber: row.tampil_sumber !== 0,
+    koreksiOtomatis: Boolean(row.koreksi_otomatis),
+    diperbarui: row.diperbarui || null,
+    diperbarui_oleh: row.diperbarui_oleh || null,
+  };
+}
+
+function createDatabase(config) {
+  fs.mkdirSync(config.DATA_DIR, { recursive: true });
+  fs.mkdirSync(config.UPLOAD_DIR, { recursive: true });
+
+  const db = new DatabaseSync(config.SQLITE_FILE);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(SCHEMA_SQL);
+
+  function withTransaction(fn) {
+    db.exec('BEGIN');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  /* ---- Statements ---- */
+  const stmtInsertUser = db.prepare(`
+    INSERT INTO pengguna (id, nama, nim, email, password_hash, peran, status, dibuat, terakhir_masuk)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtInsertUserIgnore = db.prepare(`
+    INSERT OR IGNORE INTO pengguna (id, nama, nim, email, password_hash, peran, status, dibuat, terakhir_masuk)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtListUsers = db.prepare('SELECT * FROM pengguna');
+  const stmtCountUsers = db.prepare('SELECT COUNT(*) AS total FROM pengguna');
+  const stmtFindUserById = db.prepare('SELECT * FROM pengguna WHERE id = ?');
+  const stmtFindUserByEmail = db.prepare('SELECT * FROM pengguna WHERE LOWER(email) = LOWER(?)');
+  const stmtUpdateLastLogin = db.prepare('UPDATE pengguna SET terakhir_masuk = ? WHERE id = ?');
+  const stmtUpdateUserProfile = db.prepare('UPDATE pengguna SET nama = ?, nim = ? WHERE id = ?');
+  const stmtUpdateUserPassword = db.prepare('UPDATE pengguna SET password_hash = ? WHERE id = ?');
+  const stmtUpdateUserStatus = db.prepare('UPDATE pengguna SET status = ? WHERE id = ?');
+  const stmtUpdateUserRole = db.prepare('UPDATE pengguna SET peran = ? WHERE id = ?');
+
+  const stmtRevokeToken = db.prepare('INSERT OR REPLACE INTO revoked_tokens (token_hash, exp) VALUES (?, ?)');
+  const stmtIsTokenRevoked = db.prepare('SELECT 1 AS ada FROM revoked_tokens WHERE token_hash = ? AND exp >= ?');
+  const stmtPruneRevokedTokens = db.prepare('DELETE FROM revoked_tokens WHERE exp < ?');
+
+  const stmtInsertDokumen = db.prepare(`
+    INSERT OR IGNORE INTO dokumen (
+      id, created_at, status_pemeriksaan, pesan_status, waktu_mulai, waktu_selesai,
+      user_id, user_email, nim, nama, judul, jenis_dokumen,
+      berkas_nama_asli, berkas_nama_tersimpan, berkas_ekstensi, berkas_mime,
+      berkas_ukuran_byte, berkas_ukuran,
+      teks_format, teks_karakter, teks_kata, teks_halaman, teks_cuplikan
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const stmtInsertHasil = db.prepare(`
+    INSERT OR IGNORE INTO hasil_analisis (
+      dokumen_id, skor, klasifikasi, analysis_engine,
+      llm_mode, llm_model, llm_endpoint_host, llm_json_mode,
+      llm_percobaan, llm_durasi_ms, llm_kata_terkirim, llm_dipotong,
+      llm_bagian, llm_koreksi, llm_token_json, llm_peringatan
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const stmtInsertStruktur = db.prepare(`
+    INSERT OR IGNORE INTO struktur_dokumen (dokumen_id, bagian, terdeteksi)
+    VALUES (?, ?, ?)
+  `);
+
+  const stmtInsertPassage = db.prepare(`
+    INSERT OR IGNORE INTO flagged_passages (dokumen_id, urutan, teks, similarity_percentage, source_reference)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+
+  const stmtSelectDokumenAll = db.prepare(`
+    SELECT d.*, h.skor, h.klasifikasi, h.analysis_engine,
+           h.llm_mode, h.llm_model, h.llm_endpoint_host, h.llm_json_mode,
+           h.llm_percobaan, h.llm_durasi_ms, h.llm_kata_terkirim, h.llm_dipotong,
+           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan
+    FROM dokumen d
+    LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+    ORDER BY d.created_at DESC
+  `);
+
+  const stmtSelectDokumenById = db.prepare(`
+    SELECT d.*, h.skor, h.klasifikasi, h.analysis_engine,
+           h.llm_mode, h.llm_model, h.llm_endpoint_host, h.llm_json_mode,
+           h.llm_percobaan, h.llm_durasi_ms, h.llm_kata_terkirim, h.llm_dipotong,
+           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan
+    FROM dokumen d
+    LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+    WHERE LOWER(d.id) = LOWER(?)
+  `);
+
+  const stmtCountDokumen = db.prepare('SELECT COUNT(*) AS total FROM dokumen');
+  const stmtDeleteDokumen = db.prepare('DELETE FROM dokumen WHERE LOWER(id) = LOWER(?)');
+  const stmtSelectStrukturByDoc = db.prepare(
+    'SELECT bagian, terdeteksi FROM struktur_dokumen WHERE dokumen_id = ?',
+  );
+  const stmtSelectPassagesByDoc = db.prepare(
+    'SELECT teks, similarity_percentage, source_reference FROM flagged_passages WHERE dokumen_id = ? ORDER BY urutan ASC',
+  );
+  const stmtSelectAllStruktur = db.prepare('SELECT dokumen_id, bagian, terdeteksi FROM struktur_dokumen');
+  const stmtSelectAllPassages = db.prepare(
+    'SELECT dokumen_id, teks, similarity_percentage, source_reference FROM flagged_passages ORDER BY dokumen_id, urutan ASC',
+  );
+
+  const stmtGetAiConfig = db.prepare('SELECT * FROM ai_config WHERE id = 1');
+  const stmtUpsertAiConfig = db.prepare(`
+    INSERT INTO ai_config (
+      id, aktif, penyedia, model, endpoint, api_key, suhu, max_token, timeout,
+      ambang_tinggi, ambang_sedang, maks_ukuran, simpan_riwayat, tampil_sumber,
+      koreksi_otomatis, diperbarui, diperbarui_oleh
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      aktif = excluded.aktif,
+      penyedia = excluded.penyedia,
+      model = excluded.model,
+      endpoint = excluded.endpoint,
+      api_key = excluded.api_key,
+      suhu = excluded.suhu,
+      max_token = excluded.max_token,
+      timeout = excluded.timeout,
+      ambang_tinggi = excluded.ambang_tinggi,
+      ambang_sedang = excluded.ambang_sedang,
+      maks_ukuran = excluded.maks_ukuran,
+      simpan_riwayat = excluded.simpan_riwayat,
+      tampil_sumber = excluded.tampil_sumber,
+      koreksi_otomatis = excluded.koreksi_otomatis,
+      diperbarui = excluded.diperbarui,
+      diperbarui_oleh = excluded.diperbarui_oleh
+  `);
+
+  /* ---- Hydrate helpers ---- */
+  function hydrateRecord(row, strukturRows, passageRows) {
+    const structure_analysis = {};
+    for (const s of strukturRows) {
+      structure_analysis[s.bagian] = Boolean(s.terdeteksi);
+    }
+
+    const flagged_passages = passageRows.map((p) => ({
+      text: p.teks,
+      similarity_percentage: p.similarity_percentage,
+      source_reference: p.source_reference === undefined ? null : p.source_reference,
+    }));
+
+    return {
+      status: 'success',
+      id: row.id,
+      created_at: row.created_at,
+      overall_similarity_score: typeof row.skor === 'number' ? row.skor : 0,
+      classification_level: row.klasifikasi || 'Rendah',
+      analysis_engine: row.analysis_engine || null,
+      structure_analysis,
+      flagged_passages,
+      document_metadata: {
+        user_id: row.user_id || null,
+        user_email: row.user_email || null,
+        nim: row.nim || '',
+        nama: row.nama || '',
+        judul: row.judul || '',
+        jenis_dokumen: row.jenis_dokumen || '',
+      },
+      teks_dokumen: {
+        format: row.teks_format || null,
+        jumlah_karakter: row.teks_karakter ?? null,
+        jumlah_kata: row.teks_kata ?? null,
+        jumlah_halaman: row.teks_halaman ?? null,
+        cuplikan: row.teks_cuplikan || '',
+      },
+      llm: {
+        mode: row.llm_mode || null,
+        model: row.llm_model || null,
+        endpoint_host: row.llm_endpoint_host || null,
+        json_mode: row.llm_json_mode === null || row.llm_json_mode === undefined
+          ? null
+          : (row.llm_json_mode === 'true' ? true : (row.llm_json_mode === 'false' ? false : row.llm_json_mode)),
+        percobaan: row.llm_percobaan ?? 0,
+        durasi_ms: row.llm_durasi_ms ?? 0,
+        jumlah_kata_terkirim: row.llm_kata_terkirim ?? null,
+        teks_dipotong: Boolean(row.llm_dipotong),
+        bagian: row.llm_bagian ?? 1,
+        koreksi: Boolean(row.llm_koreksi),
+        token: parseJsonOrNull(row.llm_token_json),
+        peringatan: row.llm_peringatan || null,
+      },
+      berkas: {
+        nama_asli: row.berkas_nama_asli || null,
+        nama_tersimpan: row.berkas_nama_tersimpan || null,
+        ekstensi: row.berkas_ekstensi || null,
+        mime_type: row.berkas_mime || null,
+        ukuran_byte: typeof row.berkas_ukuran_byte === 'number' ? row.berkas_ukuran_byte : null,
+        ukuran: row.berkas_ukuran || null,
+      },
+    };
+  }
+
+  function insertResultRaw(rekaman) {
+    const meta = rekaman.document_metadata || {};
+    const berkas = rekaman.berkas || {};
+    const teks = rekaman.teks_dokumen || {};
+    const llm = rekaman.llm || {};
+
+    stmtInsertDokumen.run(
+      rekaman.id,
+      rekaman.created_at || new Date().toISOString(),
+      'Selesai',
+      null,
+      rekaman.created_at || null,
+      rekaman.created_at || null,
+      meta.user_id || null,
+      meta.user_email || null,
+      meta.nim || null,
+      meta.nama || null,
+      meta.judul || null,
+      meta.jenis_dokumen || null,
+      berkas.nama_asli || null,
+      berkas.nama_tersimpan || null,
+      berkas.ekstensi || null,
+      berkas.mime_type || null,
+      typeof berkas.ukuran_byte === 'number' ? berkas.ukuran_byte : null,
+      berkas.ukuran || null,
+      teks.format || null,
+      teks.jumlah_karakter ?? null,
+      teks.jumlah_kata ?? null,
+      teks.jumlah_halaman ?? null,
+      teks.cuplikan || null,
+    );
+
+    stmtInsertHasil.run(
+      rekaman.id,
+      typeof rekaman.overall_similarity_score === 'number' ? rekaman.overall_similarity_score : null,
+      rekaman.classification_level || null,
+      rekaman.analysis_engine || null,
+      llm.mode || null,
+      llm.model || null,
+      llm.endpoint_host || null,
+      llm.json_mode === null || llm.json_mode === undefined ? null : String(llm.json_mode),
+      llm.percobaan ?? null,
+      llm.durasi_ms ?? null,
+      llm.jumlah_kata_terkirim ?? null,
+      llm.teks_dipotong ? 1 : 0,
+      llm.bagian ?? 1,
+      llm.koreksi ? 1 : 0,
+      llm.token ? JSON.stringify(llm.token) : null,
+      llm.peringatan || null,
+    );
+
+    const struktur = rekaman.structure_analysis || {};
+    Object.entries(struktur).forEach(([bagian, ada]) => {
+      stmtInsertStruktur.run(rekaman.id, bagian, ada ? 1 : 0);
+    });
+
+    const passages = Array.isArray(rekaman.flagged_passages) ? rekaman.flagged_passages : [];
+    passages.forEach((p, idx) => {
+      stmtInsertPassage.run(
+        rekaman.id,
+        idx,
+        String(p.text || ''),
+        typeof p.similarity_percentage === 'number' ? p.similarity_percentage : 0,
+        p.source_reference === undefined ? null : p.source_reference,
+      );
+    });
+  }
+
+  /* ---- Migrasi otomatis dari berkas JSON lama + seed bawaan ---- */
+  function migrateAndSeed() {
+    // 1. Migrasi pengguna dari users.json (idempotent)
+    const legacyUsers = bacaJsonAman(config.LEGACY_USERS_FILE, null);
+    if (Array.isArray(legacyUsers) && legacyUsers.length) {
+      withTransaction(() => {
+        for (const u of legacyUsers) {
+          if (!u || !u.id || !u.email || !u.password_hash) continue;
+          stmtInsertUserIgnore.run(
+            u.id,
+            u.nama || 'Pengguna',
+            u.nim || null,
+            String(u.email).toLowerCase(),
+            u.password_hash,
+            u.peran || config.PERAN_MAHASISWA,
+            u.status || config.STATUS_AKTIF,
+            u.dibuat || new Date().toISOString(),
+            u.terakhir_masuk || null,
+          );
+        }
+      });
+    }
+
+    // Seed akun bawaan bila tabel pengguna masih kosong
+    const userCount = Number(stmtCountUsers.get().total || 0);
+    if (userCount === 0) {
+      const sekarang = new Date().toISOString();
+      withTransaction(() => {
+        stmtInsertUser.run(
+          buatIdPengguna(),
+          'Aditiya Kusuma',
+          '11241002',
+          'aditiya@example.com',
+          hashPassword('aditiya123'),
+          config.PERAN_MAHASISWA,
+          config.STATUS_AKTIF,
+          sekarang,
+          null,
+        );
+        stmtInsertUser.run(
+          buatIdPengguna(),
+          'Administrator Sistem',
+          null,
+          'admin@example.com',
+          hashPassword('admin123'),
+          config.PERAN_ADMIN,
+          config.STATUS_AKTIF,
+          sekarang,
+          null,
+        );
+      });
+    }
+
+    // 2. Migrasi hasil analisis dari hasil-analisis.json (idempotent)
+    const legacyResults = bacaJsonAman(config.LEGACY_DB_FILE, null);
+    if (Array.isArray(legacyResults) && legacyResults.length) {
+      withTransaction(() => {
+        for (const r of legacyResults) {
+          if (!r || !r.id) continue;
+          insertResultRaw(r);
+        }
+      });
+    }
+
+    // 3. Migrasi konfigurasi AI dari ai-config.json bila belum ada di tabel ai_config
+    const existingCfg = stmtGetAiConfig.get();
+    if (!existingCfg) {
+      const legacyCfg = bacaJsonAman(config.LEGACY_AI_CONFIG_FILE, null);
+      if (legacyCfg && typeof legacyCfg === 'object' && !Array.isArray(legacyCfg)) {
+        saveAiConfig(legacyCfg);
+      }
+    }
+  }
+
+  /* ---- Public Repository API ---- */
+  function listUsers() {
+    return stmtListUsers.all().map(toPlainUser);
+  }
+
+  function countUsers() {
+    return Number(stmtCountUsers.get().total || 0);
+  }
+
+  function findUserById(id) {
+    if (!id) return null;
+    return toPlainUser(stmtFindUserById.get(String(id)));
+  }
+
+  function findUserByEmail(email) {
+    const kunci = String(email || '').trim().toLowerCase();
+    if (!kunci) return null;
+    return toPlainUser(stmtFindUserByEmail.get(kunci));
+  }
+
+  function createUser(user) {
+    stmtInsertUser.run(
+      user.id,
+      user.nama,
+      user.nim || null,
+      String(user.email).toLowerCase(),
+      user.password_hash,
+      user.peran,
+      user.status,
+      user.dibuat,
+      user.terakhir_masuk || null,
+    );
+    return user;
+  }
+
+  function updateLastLogin(id, isoTime) {
+    stmtUpdateLastLogin.run(isoTime, id);
+  }
+
+  function updateUserProfile(id, { nama, nim }) {
+    stmtUpdateUserProfile.run(nama, nim || null, id);
+    return findUserById(id);
+  }
+
+  function updateUserPassword(id, passwordHash) {
+    stmtUpdateUserPassword.run(passwordHash, id);
+    return findUserById(id);
+  }
+
+  function updateUserStatus(id, status) {
+    stmtUpdateUserStatus.run(status, id);
+    return findUserById(id);
+  }
+
+  function updateUserRole(id, peran) {
+    stmtUpdateUserRole.run(peran, id);
+    return findUserById(id);
+  }
+
+  function revokeToken(tokenHash, exp) {
+    stmtPruneRevokedTokens.run(Date.now());
+    stmtRevokeToken.run(tokenHash, Number(exp) || Date.now());
+  }
+
+  function isTokenRevoked(tokenHash) {
+    return Boolean(stmtIsTokenRevoked.get(tokenHash, Date.now()));
+  }
+
+  function listResults() {
+    const rows = stmtSelectDokumenAll.all();
+    if (!rows.length) return [];
+
+    const strukturMap = new Map();
+    for (const s of stmtSelectAllStruktur.all()) {
+      const list = strukturMap.get(s.dokumen_id) || [];
+      list.push(s);
+      strukturMap.set(s.dokumen_id, list);
+    }
+
+    const passageMap = new Map();
+    for (const p of stmtSelectAllPassages.all()) {
+      const list = passageMap.get(p.dokumen_id) || [];
+      list.push(p);
+      passageMap.set(p.dokumen_id, list);
+    }
+
+    return rows.map((row) => hydrateRecord(
+      row,
+      strukturMap.get(row.id) || [],
+      passageMap.get(row.id) || [],
+    ));
+  }
+
+  function countResults() {
+    return Number(stmtCountDokumen.get().total || 0);
+  }
+
+  function findResultById(id) {
+    const kunci = String(id || '').trim();
+    if (!kunci) return null;
+    const row = stmtSelectDokumenById.get(kunci);
+    if (!row) return null;
+    return hydrateRecord(
+      row,
+      stmtSelectStrukturByDoc.all(row.id),
+      stmtSelectPassagesByDoc.all(row.id),
+    );
+  }
+
+  function insertResult(rekaman) {
+    withTransaction(() => {
+      insertResultRaw(rekaman);
+    });
+    return rekaman;
+  }
+
+  function deleteResultById(id) {
+    const existing = findResultById(id);
+    if (!existing) return null;
+    stmtDeleteDokumen.run(existing.id);
+    return existing;
+  }
+
+  /**
+   * Filter & paging konsisten untuk /api/history, /api/results, dan /api/admin/histories.
+   * Isolasi data diterapkan ketat: pengguna non-admin hanya dapat melihat miliknya sendiri,
+   * namun tetap bisa memakai semua filter (klasifikasi, q, dari, sampai, limit, offset).
+   */
+  function queryResults(query = {}, pengguna = null) {
+    const nim         = ambilField(query, 'nim');
+    const klasifikasi = ambilField(query, 'classification_level', 'klasifikasi');
+    const kataKunci   = ambilField(query, 'q').toLowerCase();
+    const dari        = ambilField(query, 'dari', 'tanggal_dari');
+    const sampai      = ambilField(query, 'sampai', 'tanggal_sampai');
+    const limit       = Math.min(Math.max(parseInt(query.limit, 10) || 50, 1), 200);
+    const offset      = Math.max(parseInt(query.offset, 10) || 0, 0);
+
+    let data = listResults();
+
+    if (pengguna && pengguna.peran !== config.PERAN_ADMIN) {
+      const pemilik = pengguna.id;
+      data = data.filter((r) => r.document_metadata && r.document_metadata.user_id === pemilik);
+    }
+
+    if (nim) {
+      data = data.filter((r) => r.document_metadata && r.document_metadata.nim === nim);
+    }
+    if (klasifikasi) {
+      data = data.filter((r) => (r.classification_level || '').toLowerCase() === klasifikasi.toLowerCase());
+    }
+    if (dari) {
+      data = data.filter((r) => String(r.created_at || '') >= dari);
+    }
+    if (sampai) {
+      const batas = /^\d{4}-\d{2}-\d{2}$/.test(sampai) ? `${sampai}T23:59:59.999Z` : sampai;
+      data = data.filter((r) => String(r.created_at || '') <= batas);
+    }
+    if (kataKunci) {
+      data = data.filter((r) => {
+        const meta = r.document_metadata || {};
+        return [meta.judul, meta.nama, meta.nim, meta.jenis_dokumen]
+          .some((nilai) => String(nilai || '').toLowerCase().includes(kataKunci));
+      });
+    }
+
+    return {
+      total: data.length,
+      limit,
+      offset,
+      data: data.slice(offset, offset + limit),
+    };
+  }
+
+  function getAiConfig() {
+    return toPlainAiConfig(stmtGetAiConfig.get());
+  }
+
+  function hasAiConfig() {
+    return Boolean(stmtGetAiConfig.get());
+  }
+
+  function saveAiConfig(cfg) {
+    stmtUpsertAiConfig.run(
+      cfg.aktif ? 1 : 0,
+      cfg.penyedia || '',
+      cfg.model || '',
+      cfg.endpoint || '',
+      cfg.apiKey || '',
+      cfg.suhu,
+      cfg.maxToken,
+      cfg.timeout,
+      cfg.ambangTinggi,
+      cfg.ambangSedang,
+      cfg.maksUkuran,
+      cfg.simpanRiwayat === false ? 0 : 1,
+      cfg.tampilSumber === false ? 0 : 1,
+      cfg.koreksiOtomatis ? 1 : 0,
+      cfg.diperbarui || null,
+      cfg.diperbarui_oleh || null,
+    );
+    return true;
+  }
+
+  function close() {
+    try {
+      db.close();
+    } catch {
+      /* sudah ditutup */
+    }
+  }
+
+  migrateAndSeed();
+
+  return {
+    dbPath: config.SQLITE_FILE,
+    dbRelPath: path.relative(config.ROOT_DIR, config.SQLITE_FILE) || config.SQLITE_FILE,
+    listUsers,
+    countUsers,
+    findUserById,
+    findUserByEmail,
+    createUser,
+    updateLastLogin,
+    updateUserProfile,
+    updateUserPassword,
+    updateUserStatus,
+    updateUserRole,
+    revokeToken,
+    isTokenRevoked,
+    listResults,
+    countResults,
+    findResultById,
+    insertResult,
+    deleteResultById,
+    queryResults,
+    getAiConfig,
+    hasAiConfig,
+    saveAiConfig,
+    close,
+  };
+}
+
+module.exports = { createDatabase };

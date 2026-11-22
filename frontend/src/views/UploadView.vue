@@ -1,0 +1,492 @@
+<script setup>
+import { computed, onMounted, ref } from 'vue';
+import { useRouter } from 'vue-router';
+import {
+  BookOpen,
+  CheckCircle2,
+  CloudUpload,
+  FileText,
+  Info,
+  Loader2,
+  LockKeyhole,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+  X,
+} from 'lucide-vue-next';
+import PageHeader from '@/components/PageHeader.vue';
+import FileTypeIcon from '@/components/FileTypeIcon.vue';
+import UiAlert from '@/components/UiAlert.vue';
+import { health, request, errorMessage, TIMEOUT_UPLOAD } from '@/lib/api';
+import { extensionOf, formatBytes } from '@/lib/format';
+import { btn, inputClass } from '@/lib/ui';
+
+const router = useRouter();
+
+const form = ref({ judul: '', jenis: 'proposal' });
+const file = ref(null);
+const errors = ref({ judul: '', file: '' });
+const submitted = ref(false);
+const dragging = ref(false);
+const uploading = ref(false);
+const maxMb = ref(10);
+const maxBytes = computed(() => maxMb.value * 1024 * 1024);
+const alert = ref(null);
+
+const fileInput = ref(null);
+const dropzone = ref(null);
+const judulInput = ref(null);
+
+const allowedExtensions = ['pdf', 'doc', 'docx'];
+
+const fileError = computed(() => validateFile(file.value));
+
+function validateFile(value) {
+  if (!value) return 'Pilih berkas dokumen terlebih dahulu.';
+
+  const ext = extensionOf(value.name);
+  if (!allowedExtensions.includes(ext)) {
+    return 'Format berkas tidak didukung. Gunakan PDF, DOC, atau DOCX.';
+  }
+  if (value.size > maxBytes.value) {
+    return `Ukuran berkas ${formatBytes(value.size)} melebihi batas maksimal ${maxMb.value} MB.`;
+  }
+  if (value.size === 0) {
+    return 'Berkas kosong atau tidak dapat dibaca.';
+  }
+  return '';
+}
+
+function pilihFile(event) {
+  const selected = event.target.files?.[0] || null;
+  if (selected) {
+    file.value = selected;
+    errors.value.file = '';
+    alert.value = null;
+  }
+}
+
+function bukaPemilih() {
+  if (uploading.value) return;
+  fileInput.value?.click();
+}
+
+function hapusFile() {
+  file.value = null;
+  errors.value.file = '';
+  if (fileInput.value) fileInput.value.value = '';
+}
+
+function saatDrop(event) {
+  dragging.value = false;
+  const dropped = event.dataTransfer?.files?.[0] || null;
+  if (!dropped) return;
+
+  if (fileInput.value) {
+    try {
+      fileInput.value.files = event.dataTransfer.files;
+    } catch {
+      /* sebagian peramban menolak pengisian FileList */
+    }
+  }
+
+  file.value = dropped;
+  errors.value.file = '';
+  alert.value = null;
+}
+
+function resetForm() {
+  if (uploading.value) return;
+  form.value = { judul: '', jenis: 'proposal' };
+  hapusFile();
+  errors.value = { judul: '', file: '' };
+  submitted.value = false;
+  alert.value = null;
+}
+
+function validasi() {
+  submitted.value = true;
+  errors.value.judul = form.value.judul.trim().length < 5 ? 'Judul minimal 5 karakter.' : '';
+  errors.value.file = fileError.value;
+  return !errors.value.judul && !errors.value.file;
+}
+
+function pesanGagal(err) {
+  if (err?.status === 401) {
+    return {
+      variant: 'danger',
+      title: 'Sesi kamu sudah berakhir',
+      message: 'Silakan masuk kembali untuk melanjutkan pemeriksaan dokumen.',
+      login: true,
+    };
+  }
+  if (err?.network) {
+    return {
+      variant: 'danger',
+      title: 'Tidak dapat terhubung ke server',
+      message: 'Pastikan backend sudah berjalan (npm start), lalu coba lagi.',
+    };
+  }
+  if (err?.timeout) {
+    return {
+      variant: 'warning',
+      title: 'Permintaan melebihi batas waktu',
+      message: 'Analisis dokumen memerlukan waktu lebih lama. Silakan coba lagi.',
+    };
+  }
+  return {
+    variant: 'danger',
+    title: 'Dokumen gagal diproses',
+    message: errorMessage(err),
+  };
+}
+
+async function kirim() {
+  if (uploading.value) return;
+  alert.value = null;
+
+  if (!validasi()) {
+    if (errors.value.judul) judulInput.value?.focus();
+    else dropzone.value?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+
+  const data = new FormData();
+  data.append('judul', form.value.judul.trim());
+  data.append('jenis_dokumen', form.value.jenis);
+  data.append('file', file.value, file.value.name);
+
+  uploading.value = true;
+
+  try {
+    const result = await request('/api/upload', {
+      method: 'POST',
+      body: data,
+      timeout: TIMEOUT_UPLOAD,
+    });
+
+    const id = result?.id ? String(result.id) : '';
+    if (!id) throw new Error('Server tidak mengembalikan ID hasil analisis.');
+
+    try {
+      window.sessionStorage.setItem('hasilAnalisis', JSON.stringify(result));
+    } catch {
+      /* penyimpanan cadangan opsional */
+    }
+
+    router.push(`/hasil/${encodeURIComponent(id)}`);
+  } catch (err) {
+    alert.value = pesanGagal(err);
+    uploading.value = false;
+  }
+}
+
+onMounted(async () => {
+  try {
+    const info = await health();
+    const mb = Number(info?.ai_config?.maks_ukuran_mb);
+    if (mb >= 1) maxMb.value = mb;
+  } catch {
+    /* batas bawaan 10 MB tetap dipakai */
+  }
+});
+</script>
+
+<template>
+  <div class="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
+    <PageHeader
+      eyebrow="Pemeriksaan Dokumen"
+      title="Unggah Dokumen Proposal / Laporan Tugas Akhir"
+      description="Lengkapi judul dan jenis dokumen, lalu unggah berkas PDF, DOC, atau DOCX. Sistem akan mengekstrak teks dan menjalankan analisis AI/LLM."
+    >
+      <template #actions>
+        <RouterLink to="/riwayat" :class="btn('secondary', 'md')">
+          <FileText class="h-4 w-4" />
+          Riwayat Saya
+        </RouterLink>
+      </template>
+    </PageHeader>
+
+    <!-- Langkah -->
+    <ol class="mb-6 grid gap-2 sm:grid-cols-3">
+      <li class="flex items-center gap-2 rounded-xl bg-brand-50 px-3 py-2 text-xs font-semibold text-brand-700 ring-1 ring-inset ring-brand-100">
+        <span class="grid h-5 w-5 place-items-center rounded-full bg-brand-600 text-[10px] text-white">1</span>
+        Unggah dokumen
+      </li>
+      <li class="flex items-center gap-2 rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-500 ring-1 ring-inset ring-slate-200">
+        <span class="grid h-5 w-5 place-items-center rounded-full bg-slate-200 text-[10px] text-slate-600">2</span>
+        Ekstraksi &amp; analisis AI
+      </li>
+      <li class="flex items-center gap-2 rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-500 ring-1 ring-inset ring-slate-200">
+        <span class="grid h-5 w-5 place-items-center rounded-full bg-slate-200 text-[10px] text-slate-600">3</span>
+        Lihat hasil &amp; detail
+      </li>
+    </ol>
+
+    <div class="grid gap-6 lg:grid-cols-12">
+      <!-- Form -->
+      <section class="card p-5 sm:p-6 lg:col-span-8">
+        <div class="flex items-center gap-2">
+          <span class="grid h-9 w-9 place-items-center rounded-xl bg-brand-50 text-brand-600">
+            <UploadCloud class="h-5 w-5" />
+          </span>
+          <div>
+            <h2 class="text-sm font-bold text-slate-900">Form Unggah Dokumen</h2>
+            <p class="text-xs text-slate-500">Semua kolom bertanda wajib harus diisi.</p>
+          </div>
+        </div>
+
+        <form class="mt-6 space-y-6" @submit.prevent="kirim">
+          <!-- Judul -->
+          <div>
+            <label for="judul" class="field-label">
+              Judul Dokumen <span class="text-rose-500">*</span>
+            </label>
+            <input
+              id="judul"
+              ref="judulInput"
+              v-model="form.judul"
+              type="text"
+              :class="inputClass(submitted && errors.judul)"
+              placeholder="Contoh: Sistem Informasi Monitoring Skripsi Berbasis Web"
+              maxlength="200"
+              autocomplete="off"
+              @input="errors.judul = ''"
+            />
+            <p v-if="submitted && errors.judul" class="field-error">{{ errors.judul }}</p>
+            <p v-else class="mt-1.5 text-xs text-slate-500">Gunakan judul yang sesuai dengan isi dokumen.</p>
+          </div>
+
+          <!-- Jenis -->
+          <div>
+            <span class="field-label">Jenis Dokumen <span class="text-rose-500">*</span></span>
+            <div class="mt-2 grid gap-3 sm:grid-cols-2">
+              <label
+                class="flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition"
+                :class="
+                  form.jenis === 'proposal'
+                    ? 'border-brand-500 bg-brand-50/60 ring-1 ring-brand-500'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                "
+              >
+                <input v-model="form.jenis" type="radio" value="proposal" class="sr-only" />
+                <span
+                  class="grid h-9 w-9 shrink-0 place-items-center rounded-lg"
+                  :class="form.jenis === 'proposal' ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-500'"
+                >
+                  <FileText class="h-4 w-4" />
+                </span>
+                <span>
+                  <span class="block text-sm font-semibold text-slate-900">Proposal Tugas Akhir</span>
+                  <span class="mt-0.5 block text-xs text-slate-500">Tahap perencanaan penelitian.</span>
+                </span>
+              </label>
+
+              <label
+                class="flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition"
+                :class="
+                  form.jenis === 'laporan'
+                    ? 'border-brand-500 bg-brand-50/60 ring-1 ring-brand-500'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                "
+              >
+                <input v-model="form.jenis" type="radio" value="laporan" class="sr-only" />
+                <span
+                  class="grid h-9 w-9 shrink-0 place-items-center rounded-lg"
+                  :class="form.jenis === 'laporan' ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-500'"
+                >
+                  <BookOpen class="h-4 w-4" />
+                </span>
+                <span>
+                  <span class="block text-sm font-semibold text-slate-900">Laporan Tugas Akhir</span>
+                  <span class="mt-0.5 block text-xs text-slate-500">Hasil penelitian secara lengkap.</span>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Berkas -->
+          <div>
+            <span class="field-label">
+              Berkas Dokumen <span class="text-rose-500">*</span>
+            </span>
+
+            <input
+              ref="fileInput"
+              type="file"
+              class="sr-only"
+              accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              @change="pilihFile"
+            />
+
+            <div
+              v-if="!file"
+              ref="dropzone"
+              role="button"
+              tabindex="0"
+              class="mt-2 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-10 text-center transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+              :class="
+                dragging
+                  ? 'border-brand-500 bg-brand-50'
+                  : submitted && errors.file
+                    ? 'border-rose-300 bg-rose-50/40'
+                    : 'border-slate-300 bg-slate-50/60 hover:border-brand-400 hover:bg-brand-50/40'
+              "
+              @click="bukaPemilih"
+              @keydown.enter.prevent="bukaPemilih"
+              @keydown.space.prevent="bukaPemilih"
+              @dragenter.prevent="dragging = true"
+              @dragover.prevent="dragging = true"
+              @dragleave.prevent="dragging = false"
+              @drop.prevent="saatDrop"
+            >
+              <span
+                class="grid h-12 w-12 place-items-center rounded-2xl transition"
+                :class="dragging ? 'bg-brand-600 text-white' : 'bg-white text-brand-600 shadow-sm ring-1 ring-slate-200'"
+              >
+                <CloudUpload class="h-6 w-6" />
+              </span>
+              <p class="mt-4 text-sm font-semibold text-slate-800">
+                {{ dragging ? 'Lepaskan berkas di sini' : 'Tarik dan lepas berkas di sini' }}
+              </p>
+              <p class="mt-1 text-xs text-slate-500">
+                atau <span class="font-semibold text-brand-700">klik untuk memilih berkas</span>
+              </p>
+              <p class="mt-3 text-[11px] text-slate-400">
+                PDF, DOC, atau DOCX &middot; maksimal {{ maxMb }} MB
+              </p>
+            </div>
+
+            <div v-else class="mt-2 flex items-center gap-4 rounded-2xl border border-slate-200 bg-white p-4">
+              <FileTypeIcon :filename="file.name" />
+              <div class="min-w-0 flex-1">
+                <p class="truncate text-sm font-semibold text-slate-900">{{ file.name }}</p>
+                <p class="mt-0.5 text-xs text-slate-500">
+                  {{ formatBytes(file.size) }} &middot; {{ extensionOf(file.name).toUpperCase() }}
+                </p>
+                <p v-if="fileError" class="mt-1 text-xs font-medium text-rose-600">{{ fileError }}</p>
+                <p v-else class="mt-1 flex items-center gap-1 text-xs font-medium text-emerald-600">
+                  <CheckCircle2 class="h-3.5 w-3.5" />
+                  Berkas siap diperiksa
+                </p>
+              </div>
+              <button
+                type="button"
+                class="grid h-9 w-9 place-items-center rounded-xl text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+                title="Hapus berkas"
+                aria-label="Hapus berkas"
+                @click="hapusFile"
+              >
+                <X class="h-4 w-4" />
+              </button>
+            </div>
+
+            <p v-if="submitted && errors.file && file" class="field-error">{{ errors.file }}</p>
+
+            <div class="mt-3 flex flex-wrap gap-2">
+              <button v-if="file" type="button" :class="btn('secondary', 'sm')" @click="bukaPemilih">
+                <CloudUpload class="h-3.5 w-3.5" />
+                Ganti berkas
+              </button>
+              <button v-if="file" type="button" :class="btn('danger-soft', 'sm')" @click="hapusFile">
+                <Trash2 class="h-3.5 w-3.5" />
+                Hapus
+              </button>
+            </div>
+          </div>
+
+          <UiAlert
+            v-if="alert"
+            :variant="alert.variant"
+            :title="alert.title"
+            :message="alert.message"
+            dismissible
+            @close="alert = null"
+          >
+            <RouterLink
+              v-if="alert.login"
+              to="/login?redirect=/upload"
+              class="mt-2 inline-flex text-sm font-semibold underline"
+            >
+              Masuk kembali
+            </RouterLink>
+          </UiAlert>
+
+          <div class="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-5">
+            <button type="submit" :class="btn('primary', 'md')" :disabled="uploading">
+              <Loader2 v-if="uploading" class="h-4 w-4 animate-spin" />
+              <Sparkles v-else class="h-4 w-4" />
+              {{ uploading ? 'Menganalisis dokumen…' : 'Analisis Dokumen' }}
+            </button>
+            <button type="button" :class="btn('secondary', 'md')" :disabled="uploading" @click="resetForm">
+              Reset
+            </button>
+            <p v-if="uploading" class="text-xs text-slate-500">
+              Proses ini dapat memakan waktu hingga beberapa menit.
+            </p>
+          </div>
+        </form>
+      </section>
+
+      <!-- Sidebar -->
+      <aside class="space-y-6 lg:col-span-4">
+        <div class="card p-5">
+          <div class="flex items-center gap-2">
+            <span class="grid h-8 w-8 place-items-center rounded-lg bg-brand-50 text-brand-600">
+              <Info class="h-4 w-4" />
+            </span>
+            <h2 class="text-sm font-bold text-slate-900">Ketentuan Dokumen</h2>
+          </div>
+          <ul class="mt-4 space-y-3 text-sm text-slate-600">
+            <li class="flex items-start gap-2.5">
+              <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+              Format <strong class="font-semibold text-slate-800">PDF, DOC, atau DOCX</strong>.
+            </li>
+            <li class="flex items-start gap-2.5">
+              <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+              Ukuran maksimal <strong class="font-semibold text-slate-800">{{ maxMb }} MB</strong> per dokumen.
+            </li>
+            <li class="flex items-start gap-2.5">
+              <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+              Teks harus dapat diekstrak. Dokumen hasil pindai (gambar) tidak dapat dianalisis.
+            </li>
+            <li class="flex items-start gap-2.5">
+              <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+              Minimal 10 kata agar dokumen layak dianalisis.
+            </li>
+          </ul>
+        </div>
+
+        <div class="card bg-gradient-to-br from-brand-50 via-white to-cyan-50 p-5">
+          <div class="flex items-center gap-2">
+            <ShieldCheck class="h-5 w-5 text-brand-600" />
+            <h2 class="text-sm font-bold text-slate-900">Catatan Penting</h2>
+          </div>
+          <ul class="mt-4 space-y-3 text-sm leading-relaxed text-slate-600">
+            <li class="flex gap-2.5">
+              <LockKeyhole class="mt-0.5 h-4 w-4 shrink-0 text-brand-500" />
+              Dokumen hanya dapat diakses oleh pemiliknya dan Administrator.
+            </li>
+            <li class="flex gap-2.5">
+              <Sparkles class="mt-0.5 h-4 w-4 shrink-0 text-brand-500" />
+              Analisis memerlukan layanan AI/LLM yang aktif dan koneksi internet.
+            </li>
+            <li class="flex gap-2.5">
+              <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-brand-500" />
+              Hasil bersifat indikasi awal, bukan keputusan akhir tentang plagiarisme.
+            </li>
+          </ul>
+        </div>
+
+        <div class="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs leading-relaxed text-amber-800">
+          <p class="font-semibold">Privasi dokumen</p>
+          <p class="mt-1">
+            Teks dokumen dikirim ke penyedia layanan AI yang dikonfigurasi Administrator.
+            Hindari mengunggah dokumen yang tidak boleh diproses pihak ketiga.
+          </p>
+        </div>
+      </aside>
+    </div>
+  </div>
+</template>

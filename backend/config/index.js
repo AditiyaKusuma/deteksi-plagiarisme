@@ -1,0 +1,176 @@
+'use strict';
+
+const path = require('path');
+const crypto = require('crypto');
+
+const ROOT_DIR = path.resolve(__dirname, '..', '..');
+
+// Muat .env hanya bila belum ditolak secara eksplisit (mis. oleh suite uji).
+const hasilDotenv = process.env.SKIP_DOTENV === 'true'
+  ? { error: new Error('SKIP_DOTENV') }
+  : require('dotenv').config({ path: path.join(ROOT_DIR, '.env'), quiet: true });
+
+const DOTENV_TERMUAT = !hasilDotenv.error;
+
+const PERAN_MAHASISWA = 'Mahasiswa';
+const PERAN_ADMIN     = 'Administrator';
+const STATUS_AKTIF    = 'Aktif';
+const STATUS_NONAKTIF = 'Nonaktif';
+
+const PENYEDIA_AI = ['openai', 'gemini', 'anthropic', 'mistral', 'ollama', 'lainnya'];
+const ALLOWED_EXT = ['.pdf', '.doc', '.docx'];
+const RE_EMAIL    = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+const MAX_FILE_SIZE         = 50 * 1024 * 1024;
+const MAKS_UKURAN_MB        = 50;
+const MAKS_UKURAN_BAWAAN_MB = 10;
+const MIN_KATA_TEREKSTRAKSI = 10;
+const TARGET_KATA_BAGIAN    = 4000;
+const MAKS_BAGIAN_ANALISIS  = 5;
+
+const STRUKTUR_DOKUMEN = [
+  'Cover / Halaman Judul',
+  'Bab I Pendahuluan',
+  'Bab II Tinjauan Pustaka',
+  'Bab III Metodologi',
+];
+
+const ALIAS_STRUKTUR = {
+  'Cover / Halaman Judul': ['cover / halaman judul', 'cover', 'halaman judul', 'judul'],
+  'Bab I Pendahuluan': ['bab i pendahuluan', 'bab 1 pendahuluan', 'pendahuluan', 'bab i'],
+  'Bab II Tinjauan Pustaka': ['bab ii tinjauan pustaka', 'bab 2 tinjauan pustaka', 'tinjauan pustaka', 'bab ii'],
+  'Bab III Metodologi': ['bab iii metodologi', 'bab 3 metodologi', 'metodologi', 'metode penelitian', 'bab iii'],
+};
+
+/**
+ * Membaca konfigurasi runtime dari environment (dengan override opsional untuk uji).
+ * Dipanggil saat createApp() sehingga tes dapat memakai DATA_DIR / opsi terisolasi.
+ */
+function loadConfig(overrides = {}) {
+  const env = { ...process.env, ...overrides };
+
+  const PORT = Number(env.PORT) || 3000;
+  const HOST = env.HOST || '0.0.0.0';
+  const DIST_DIR = path.join(ROOT_DIR, 'dist');
+  const DATA_DIR = env.DATA_DIR ? path.resolve(env.DATA_DIR) : path.join(ROOT_DIR, 'data');
+  const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+  const SQLITE_FILE = path.join(DATA_DIR, 'ippl.db');
+
+  // Legacy JSON paths (dipakai hanya untuk migrasi satu kali ke SQLite).
+  const LEGACY_DB_FILE        = path.join(DATA_DIR, 'hasil-analisis.json');
+  const LEGACY_USERS_FILE     = path.join(DATA_DIR, 'users.json');
+  const LEGACY_AI_CONFIG_FILE = path.join(DATA_DIR, 'ai-config.json');
+
+  // Default CORS: origin lokal yang aman (tidak terbuka '*' secara default).
+  const defaultOrigins = [
+    `http://localhost:${PORT}`,
+    `http://127.0.0.1:${PORT}`,
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+  ].join(',');
+  const CORS_ORIGIN = String(env.CORS_ORIGIN || '').trim() || defaultOrigins;
+
+  const LLM_API_KEY     = String(env.LLM_API_KEY || env.OPENAI_API_KEY || '').trim();
+  const LLM_BASE_URL    = String(env.LLM_BASE_URL || 'https://api.openai.com/v1')
+    .trim().replace(/\/+$/, '');
+  const LLM_MODEL_NAME  = String(env.LLM_MODEL_NAME || env.LLM_MODEL || 'gpt-4o-mini').trim();
+  const LLM_PROVIDER    = String(env.LLM_PROVIDER || 'auto').trim().toLowerCase();
+  const LLM_TIMEOUT_MS  = Math.min(Math.max(Number(env.LLM_TIMEOUT_MS) || 30000, 1000), 30000);
+  const LLM_MAX_KATA    = Math.min(Math.max(Number(env.LLM_MAX_KATA) || 8000, 200), 8000);
+  const LLM_TEMPERATURE = Number.isFinite(Number(env.LLM_TEMPERATURE))
+    ? Number(env.LLM_TEMPERATURE) : 0.2;
+  const LLM_JSON_MODE   = String(env.LLM_JSON_MODE || 'auto').trim().toLowerCase();
+  const LLM_FALLBACK_SIMULASI =
+    String(env.LLM_FALLBACK_SIMULASI || 'false').trim().toLowerCase() === 'true';
+
+  const AUTH_SECRET_RAW = String(env.AUTH_SECRET || '').trim();
+  const AUTH_SECRET = AUTH_SECRET_RAW || crypto.randomBytes(32).toString('hex');
+  const AUTH_SECRET_DARI_ENV = AUTH_SECRET_RAW.length > 0;
+  const AUTH_TTL_MS = Math.min(Math.max(Number(env.AUTH_TTL_JAM) || 12, 1), 168) * 3600 * 1000;
+
+  // Rate limiting (dapat disesuaikan via env)
+  const RATE_LIMIT_DISABLED   = String(env.RATE_LIMIT_DISABLED || 'false').trim().toLowerCase() === 'true';
+  const RATE_LIMIT_WINDOW_MS  = Math.max(Number(env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000, 1000);
+  const RATE_LIMIT_AUTH_MAX   = Math.max(Number(env.RATE_LIMIT_AUTH_MAX) || 20, 1);
+  const RATE_LIMIT_UPLOAD_MAX = Math.max(Number(env.RATE_LIMIT_UPLOAD_MAX) || 15, 1);
+  const RATE_LIMIT_API_MAX    = Math.max(Number(env.RATE_LIMIT_API_MAX) || 300, 1);
+
+  const TRUST_PROXY = String(env.TRUST_PROXY || 'false').trim().toLowerCase() === 'true';
+
+  function providerAktif() {
+    if (LLM_PROVIDER === 'openai' || LLM_PROVIDER === 'gemini') return LLM_PROVIDER;
+    const dasar = LLM_BASE_URL.toLowerCase();
+    if (dasar.includes('generativelanguage') || dasar.includes('gemini')) return 'gemini';
+    if (/^gemini/i.test(LLM_MODEL_NAME)) return 'gemini';
+    return 'openai';
+  }
+
+  return {
+    ROOT_DIR,
+    DIST_DIR,
+    DATA_DIR,
+    UPLOAD_DIR,
+    SQLITE_FILE,
+    LEGACY_DB_FILE,
+    LEGACY_USERS_FILE,
+    LEGACY_AI_CONFIG_FILE,
+    DOTENV_TERMUAT,
+    PORT,
+    HOST,
+    CORS_ORIGIN,
+    LLM_API_KEY,
+    LLM_BASE_URL,
+    LLM_MODEL_NAME,
+    LLM_PROVIDER,
+    LLM_TIMEOUT_MS,
+    LLM_MAX_KATA,
+    LLM_TEMPERATURE,
+    LLM_JSON_MODE,
+    LLM_FALLBACK_SIMULASI,
+    AUTH_SECRET,
+    AUTH_SECRET_DARI_ENV,
+    AUTH_TTL_MS,
+    RATE_LIMIT_DISABLED,
+    RATE_LIMIT_WINDOW_MS,
+    RATE_LIMIT_AUTH_MAX,
+    RATE_LIMIT_UPLOAD_MAX,
+    RATE_LIMIT_API_MAX,
+    TRUST_PROXY,
+    MAX_FILE_SIZE,
+    MAKS_UKURAN_MB,
+    MAKS_UKURAN_BAWAAN_MB,
+    MIN_KATA_TEREKSTRAKSI,
+    TARGET_KATA_BAGIAN,
+    MAKS_BAGIAN_ANALISIS,
+    ALLOWED_EXT,
+    PENYEDIA_AI,
+    STRUKTUR_DOKUMEN,
+    ALIAS_STRUKTUR,
+    PERAN_MAHASISWA,
+    PERAN_ADMIN,
+    STATUS_AKTIF,
+    STATUS_NONAKTIF,
+    RE_EMAIL,
+    providerAktif,
+  };
+}
+
+module.exports = {
+  ROOT_DIR,
+  PERAN_MAHASISWA,
+  PERAN_ADMIN,
+  STATUS_AKTIF,
+  STATUS_NONAKTIF,
+  PENYEDIA_AI,
+  ALLOWED_EXT,
+  RE_EMAIL,
+  MAX_FILE_SIZE,
+  MAKS_UKURAN_MB,
+  MAKS_UKURAN_BAWAAN_MB,
+  MIN_KATA_TEREKSTRAKSI,
+  TARGET_KATA_BAGIAN,
+  MAKS_BAGIAN_ANALISIS,
+  STRUKTUR_DOKUMEN,
+  ALIAS_STRUKTUR,
+  loadConfig,
+};

@@ -1,0 +1,254 @@
+'use strict';
+
+const express = require('express');
+const { AppError } = require('../utils/errors');
+const { ambilField, buatIdPengguna } = require('../utils/helpers');
+const { hashPassword, periksaPassword, hashToken } = require('../utils/security');
+const { SESSION_COOKIE_NAME } = require('../middlewares/auth');
+
+function setSessionCookie(req, res, token, ttlMs) {
+  const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isHttps,
+    path: '/',
+    maxAge: ttlMs,
+  });
+}
+
+function clearSessionCookie(req, res) {
+  const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isHttps,
+    path: '/',
+  });
+}
+
+function publikPengguna(user) {
+  return {
+    id: user.id,
+    nama: user.nama,
+    nim: user.nim || null,
+    email: user.email,
+    peran: user.peran,
+    status: user.status,
+    dibuat: user.dibuat || null,
+    terakhir_masuk: user.terakhir_masuk || null,
+  };
+}
+
+function createAuthRouter({ config, db, tokenService, authMiddleware, authLimiter }) {
+  const router = express.Router();
+  const { wajibLogin } = authMiddleware;
+
+  /* -------------------- POST /api/auth/register (UC-01) -------------------- */
+  router.post('/auth/register', authLimiter, (req, res, next) => {
+    try {
+      const body  = req.body || {};
+      const nama  = ambilField(body, 'nama', 'nama_lengkap', 'namaLengkap', 'name');
+      const email = ambilField(body, 'email', 'surel', 'username').toLowerCase();
+      const sandi = String(body.password === undefined ? (body.sandi || body.kata_sandi || '') : body.password);
+      const nim   = ambilField(body, 'nim', 'NIM', 'nim_mahasiswa', 'nimMahasiswa');
+      const peran = ambilField(body, 'peran', 'role').toLowerCase();
+
+      if (nama.length < 3) {
+        throw new AppError(400, 'Field "nama" wajib diisi, minimal 3 karakter.', { field: 'nama' });
+      }
+      if (nama.length > 60) {
+        throw new AppError(400, 'Field "nama" maksimal 60 karakter.', { field: 'nama' });
+      }
+      if (!config.RE_EMAIL.test(email)) {
+        throw new AppError(400, 'Field "email" tidak berformat email yang sah.', { email });
+      }
+      if (sandi.length < 8) {
+        throw new AppError(400, 'Field "password" minimal 8 karakter.', { field: 'password' });
+      }
+      if (nim && !/^[0-9]{8,12}$/.test(nim)) {
+        throw new AppError(400, 'Field "nim" harus berupa angka 8-12 digit.', { nim });
+      }
+      if (peran && peran !== config.PERAN_MAHASISWA.toLowerCase()) {
+        throw new AppError(400, 'Pendaftaran ini hanya untuk akun Mahasiswa.', { peran });
+      }
+      if (db.findUserByEmail(email)) {
+        throw new AppError(409, `Email ${email} sudah terdaftar. `
+          + 'Silakan masuk atau gunakan email lain.', { email });
+      }
+
+      const pengguna = {
+        id: buatIdPengguna(),
+        nama,
+        nim: nim || null,
+        email,
+        password_hash: hashPassword(sandi),
+        peran: config.PERAN_MAHASISWA,
+        status: config.STATUS_AKTIF,
+        dibuat: new Date().toISOString(),
+        terakhir_masuk: null,
+      };
+
+      db.createUser(pengguna);
+      console.log(`[auth] pendaftaran baru: ${pengguna.email} (${pengguna.peran})`);
+
+      res.status(201).json({
+        status: 'success',
+        message: 'Pendaftaran berhasil. Silakan masuk dengan akun barumu.',
+        user: publikPengguna(pengguna),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* --------------------- POST /api/auth/login (UC-02) ---------------------- */
+  router.post('/auth/login', authLimiter, (req, res, next) => {
+    try {
+      const body  = req.body || {};
+      const email = ambilField(body, 'email', 'surel', 'username').toLowerCase();
+      const sandi = String(body.password === undefined ? (body.sandi || body.kata_sandi || '') : body.password);
+      const peranDiminta = ambilField(body, 'peran', 'role').toLowerCase();
+
+      if (!email || !sandi) {
+        throw new AppError(400, 'Field "email" dan "password" wajib diisi.');
+      }
+
+      const pengguna = db.findUserByEmail(email);
+
+      if (!pengguna || !periksaPassword(sandi, pengguna.password_hash)) {
+        console.warn(`[auth] gagal masuk: ${email || '(email kosong)'}`);
+        throw new AppError(401, 'Data akun tidak sesuai. Periksa kembali email dan password.');
+      }
+      if (String(pengguna.status) !== config.STATUS_AKTIF) {
+        throw new AppError(403, 'Akun ini sedang tidak aktif. Hubungi Administrator.');
+      }
+      if (peranDiminta && peranDiminta !== String(pengguna.peran).toLowerCase()) {
+        throw new AppError(403, `Akun ini berperan ${pengguna.peran}, bukan ${peranDiminta}.`, {
+          peran: pengguna.peran,
+        });
+      }
+
+      const sekarang = new Date().toISOString();
+      db.updateLastLogin(pengguna.id, sekarang);
+      pengguna.terakhir_masuk = sekarang;
+
+      const { token, payload } = tokenService.buatTokenSesi(pengguna);
+      setSessionCookie(req, res, token, config.AUTH_TTL_MS);
+      console.log(`[auth] masuk: ${pengguna.email} (${pengguna.peran})`);
+
+      res.json({
+        status: 'success',
+        message: `Selamat datang, ${pengguna.nama}.`,
+        token,
+        tipe: 'Bearer',
+        kedaluwarsa: new Date(payload.exp).toISOString(),
+        user: publikPengguna(pengguna),
+        sesi: {
+          nama: pengguna.nama,
+          nim: pengguna.nim || '',
+          email: pengguna.email,
+          peran: pengguna.peran,
+          masuk: new Date(payload.iat).toISOString(),
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* ----------------------- POST /api/auth/logout --------------------------- */
+  router.post('/auth/logout', (req, res) => {
+    const token = authMiddleware.ambilTokenPermintaan(req);
+    const payload = token ? tokenService.bacaTokenSesi(token) : null;
+    if (token && payload) {
+      db.revokeToken(hashToken(token), payload.exp);
+    }
+    clearSessionCookie(req, res);
+    res.json({ status: 'success', message: 'Berhasil keluar dari sesi.' });
+  });
+
+  /* ------------------------- GET /api/auth/me ------------------------------ */
+  router.get('/auth/me', wajibLogin, (req, res) => {
+    res.json({
+      status: 'success',
+      user: publikPengguna(req.pengguna),
+    });
+  });
+
+  /* ---------------------- PATCH /api/auth/profile -------------------------- */
+  router.patch('/auth/profile', wajibLogin, (req, res, next) => {
+    try {
+      const body = req.body || {};
+      const nama = body.nama !== undefined
+        ? String(body.nama || '').trim()
+        : req.pengguna.nama;
+      const nimRaw = body.nim !== undefined
+        ? String(body.nim || '').trim()
+        : String(req.pengguna.nim || '').trim();
+
+      if (nama.length < 3) {
+        throw new AppError(400, 'Field "nama" wajib diisi, minimal 3 karakter.', { field: 'nama' });
+      }
+      if (nama.length > 60) {
+        throw new AppError(400, 'Field "nama" maksimal 60 karakter.', { field: 'nama' });
+      }
+      if (nimRaw && !/^[0-9]{8,12}$/.test(nimRaw)) {
+        throw new AppError(400, 'Field "nim" harus berupa angka 8-12 digit.', { field: 'nim', nim: nimRaw });
+      }
+
+      const diperbarui = db.updateUserProfile(req.pengguna.id, { nama, nim: nimRaw || null });
+      res.json({
+        status: 'success',
+        message: 'Profil akun berhasil diperbarui.',
+        user: publikPengguna(diperbarui),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* ---------------------- PATCH /api/auth/password ------------------------- */
+  router.patch('/auth/password', wajibLogin, authLimiter, (req, res, next) => {
+    try {
+      const body = req.body || {};
+      const sandiLama = String(body.current_password ?? body.password_lama ?? body.old_password ?? '');
+      const sandiBaru = String(body.new_password ?? body.password_baru ?? '');
+
+      if (!sandiLama || !sandiBaru) {
+        throw new AppError(400, 'Password saat ini dan password baru wajib diisi.');
+      }
+      if (!periksaPassword(sandiLama, req.pengguna.password_hash)) {
+        throw new AppError(401, 'Password saat ini tidak sesuai.', { field: 'current_password' });
+      }
+      if (sandiBaru.length < 8) {
+        throw new AppError(400, 'Password baru minimal 8 karakter.', { field: 'new_password' });
+      }
+      if (sandiBaru === sandiLama) {
+        throw new AppError(400, 'Password baru harus berbeda dari password saat ini.', { field: 'new_password' });
+      }
+
+      const diperbarui = db.updateUserPassword(req.pengguna.id, hashPassword(sandiBaru));
+      if (req.token && req.sesi) {
+        db.revokeToken(hashToken(req.token), req.sesi.exp);
+      }
+
+      const { token, payload } = tokenService.buatTokenSesi(diperbarui);
+      setSessionCookie(req, res, token, config.AUTH_TTL_MS);
+
+      res.json({
+        status: 'success',
+        message: 'Password berhasil diperbarui.',
+        token,
+        kedaluwarsa: new Date(payload.exp).toISOString(),
+        user: publikPengguna(diperbarui),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return router;
+}
+
+module.exports = { createAuthRouter, publikPengguna };

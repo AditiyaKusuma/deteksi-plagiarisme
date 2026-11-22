@@ -10,26 +10,32 @@
 # ---- Dependensi (dipasang lewat "npm install") ----
 node_modules/
 
+# ---- Hasil build frontend (dibuat ulang lewat "npm run build") ----
+dist/
+frontend/dist/
+.vite/
+
 # ---- Rahasia & konfigurasi lokal ----
 # .env memuat LLM_API_KEY dan AUTH_SECRET -> jangan pernah di-commit.
 .env
 .env.local
 .env.*.local
+*.pem
+*.key
 
 # ---- Data runtime (dibuat/diubah saat aplikasi berjalan) ----
-# users.json memuat hash kata sandi, ai-config.json memuat kunci API provider.
+# ippl.db (SQLite) & berkas JSON lama memuat hash kata sandi dan kunci API.
 data/uploads/
+data/*.db
+data/*.db-shm
+data/*.db-wal
 data/users.json
 data/ai-config.json
 data/hasil-analisis.json
 data/*.tmp
 
-# ---- Log pengujian ----
-# Log baru diabaikan; dua log lama yang sudah tercatat di git tetap terpantau
-# supaya pemindahannya ke folder logs/ tidak menghilangkannya dari riwayat.
-logs/*
-!logs/.smoke-out.log
-!logs/.smoke-err.log
+# ---- Log ----
+logs/
 /*.log
 
 # ---- Berkas sementara editor & sistem operasi ----

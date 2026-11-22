@@ -1,0 +1,61 @@
+'use strict';
+
+const express = require('express');
+const pkg = require('../../package.json');
+
+function createHealthRouter({ config, db, aiConfigService }) {
+  const router = express.Router();
+
+  router.get('/health', (req, res) => {
+    const k = aiConfigService.konfigLlm();
+    const siap = aiConfigService.llmSiap();
+
+    res.json({
+      status: 'success',
+      service: pkg.name || 'deteksi-plagiarisme-api',
+      version: pkg.version || '0.7.0',
+      storage: 'sqlite',
+      progress: siap ? '50% (analisis LLM nyata)' : '30% (LLM belum dikonfigurasi)',
+      analysis_engine: siap
+        ? `llm-${k.penyedia}-v1 (${k.model})`
+        : 'simulasi-llm-v1 (fallback)',
+      llm: {
+        dikonfigurasi: siap,
+        provider: k.penyedia,
+        model: k.model,
+        base_url_host: aiConfigService.hostLLM(),
+        json_mode: config.LLM_JSON_MODE,
+        max_kata: config.LLM_MAX_KATA,
+        timeout_ms: k.timeoutMs,
+        max_token: k.maxToken,
+        suhu: k.suhu,
+        fallback_simulasi: config.LLM_FALLBACK_SIMULASI,
+      },
+      ekstraksi_teks: {
+        pdf: 'pdf-parse',
+        docx: 'mammoth',
+        min_kata: config.MIN_KATA_TEREKSTRAKSI,
+      },
+      total_hasil: db.countResults(),
+      total_pengguna: db.countUsers(),
+      maks_ukuran_mb: k.maksUkuranMb,
+      ai_config: {
+        tersimpan: aiConfigService.panelAiTersimpan(),
+        aktif: k.aktif,
+        penyedia: k.penyedia,
+        model: k.model,
+        ambang_tinggi: k.ambangTinggi,
+        ambang_sedang: k.ambangSedang,
+        maks_ukuran_mb: k.maksUkuranMb,
+        simpan_riwayat: k.simpanRiwayat,
+        tampil_sumber: k.tampilSumber,
+        koreksi_otomatis: k.koreksiOtomatis,
+      },
+      waktu_server: new Date().toISOString(),
+    });
+  });
+
+  return router;
+}
+
+module.exports = { createHealthRouter };

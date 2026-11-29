@@ -90,13 +90,14 @@ function createApp(configOverrides = {}, serviceOverrides = {}) {
   /* ---- CORS ---- */
   const allowedOrigins = config.CORS_ORIGIN === '*'
     ? null
-    : config.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+    : config.CORS_ORIGIN.split(',').map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean);
 
   app.use(cors({
     origin: (origin, cb) => {
       // Permintaan same-origin / server-to-server / CLI tidak selalu punya header Origin
       if (!origin || !allowedOrigins) return cb(null, true);
-      if (allowedOrigins.includes(origin)) return cb(null, true);
+      const normalized = String(origin).trim().replace(/\/+$/, '');
+      if (allowedOrigins.includes(normalized)) return cb(null, true);
       return cb(new AppError(403, `Origin tidak diizinkan oleh kebijakan CORS: ${origin}`));
     },
     credentials: Boolean(allowedOrigins),

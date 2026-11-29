@@ -21,7 +21,9 @@
     "tugas-akhir",
     "express",
     "rest-api",
-    "mock-data"
+    "sqlite",
+    "vue3",
+    "plagiarism-detection"
   ],
   "license": "MIT",
   "dependencies": {

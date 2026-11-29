@@ -1,0 +1,64 @@
+services:
+  - type: web
+    name: deteksi-plagiarisme
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATA_DIR
+        value: /app/data
+      - key: TRUST_PROXY
+        value: "true"
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: AUTH_TTL_JAM
+        value: "12"
+      - key: CORS_ORIGIN
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: LLM_MODEL_NAME
+        value: gemini-2.0-flash
+      - key: LLM_BASE_URL
+        value: https://generativelanguage.googleapis.com/v1beta
+      - key: LLM_TIMEOUT_MS
+        value: "30000"
+      - key: LLM_MAX_KATA
+        value: "8000"
+      - key: LLM_TEMPERATURE
+        value: "0.2"
+      - key: LLM_JSON_MODE
+        value: auto
+      - key: LLM_FALLBACK_SIMULASI
+        value: "false"
+      - key: FREE_QUOTA_PER_MONTH
+        value: "3"
+      - key: FREE_MAX_FILE_MB
+        value: "50"
+      - key: PREMIUM_MAX_FILE_MB
+        value: "100"
+      - key: MIDTRANS_IS_PRODUCTION
+        value: "false"
+      - key: MIDTRANS_SERVER_KEY
+        sync: false
+      - key: MIDTRANS_CLIENT_KEY
+        sync: false
+      - key: PAYMENT_MANUAL_ENABLED
+        value: "true"
+      - key: PAYMENT_BANK_NAME
+        value: Bank BCA
+      - key: PAYMENT_BANK_ACCOUNT
+        value: "1234567890"
+      - key: PAYMENT_BANK_HOLDER
+        value: Deteksi Plagiarisme TA
+      - key: PAYMENT_EWALLET_INFO
+        value: "QRIS / DANA / GoPay: 0812-3456-7890"
+      - key: PAYMENT_EXPIRY_HOURS
+        value: "24"

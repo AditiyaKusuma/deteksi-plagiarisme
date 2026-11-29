@@ -17,6 +17,7 @@ const { notFoundHandler, createErrorHandler } = require('./middlewares/errorHand
 const { createExtractorService } = require('./services/extractor');
 const { createAiConfigService } = require('./services/aiConfig');
 const { createLlmService } = require('./services/llm');
+const { createCorpusSimilarityService } = require('./services/corpusSimilarity');
 const { createPaymentService } = require('./services/payment');
 const { createApiRouter } = require('./routes');
 
@@ -49,6 +50,7 @@ function createApp(configOverrides = {}) {
   const extractorService = createExtractorService(config);
   const aiConfigService = createAiConfigService({ config, db });
   const llmService = createLlmService({ config, aiConfigService, extractorService });
+  const corpusSimilarityService = createCorpusSimilarityService({ db });
   const paymentService = createPaymentService({ config, db, aiConfigService });
 
   const apiLimiter = createRateLimiter({
@@ -125,6 +127,7 @@ function createApp(configOverrides = {}) {
     aiConfigService,
     extractorService,
     llmService,
+    corpusSimilarityService,
     paymentService,
   });
 

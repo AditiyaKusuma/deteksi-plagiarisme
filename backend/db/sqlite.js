@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS hasil_analisis (
   llm_bagian         INTEGER,
   llm_koreksi        INTEGER,
   llm_token_json     TEXT,
-  llm_peringatan     TEXT
+  llm_peringatan     TEXT,
+  corpus_json        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS struktur_dokumen (
@@ -80,6 +81,13 @@ CREATE TABLE IF NOT EXISTS flagged_passages (
   similarity_percentage INTEGER,
   source_reference      TEXT,
   PRIMARY KEY (dokumen_id, urutan)
+);
+
+CREATE TABLE IF NOT EXISTS dokumen_teks (
+  dokumen_id    TEXT PRIMARY KEY REFERENCES dokumen(id) ON DELETE CASCADE,
+  teks_lengkap  TEXT NOT NULL,
+  teks_hash     TEXT NOT NULL,
+  jumlah_kata   INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS ai_config (
@@ -302,6 +310,12 @@ function createDatabase(config) {
     db.exec('ALTER TABLE pengguna ADD COLUMN premium_berakhir TEXT');
   }
 
+  // Migrasi kolom corpus_json pada hasil_analisis untuk database yang sudah ada
+  const hasilCols = new Set(db.prepare('PRAGMA table_info(hasil_analisis)').all().map((c) => c.name));
+  if (!hasilCols.has('corpus_json')) {
+    db.exec('ALTER TABLE hasil_analisis ADD COLUMN corpus_json TEXT');
+  }
+
   function withTransaction(fn) {
     db.exec('BEGIN');
     try {
@@ -433,8 +447,8 @@ function createDatabase(config) {
       dokumen_id, skor, klasifikasi, analysis_engine,
       llm_mode, llm_model, llm_endpoint_host, llm_json_mode,
       llm_percobaan, llm_durasi_ms, llm_kata_terkirim, llm_dipotong,
-      llm_bagian, llm_koreksi, llm_token_json, llm_peringatan
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      llm_bagian, llm_koreksi, llm_token_json, llm_peringatan, corpus_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const stmtInsertStruktur = db.prepare(`
@@ -447,11 +461,16 @@ function createDatabase(config) {
     VALUES (?, ?, ?, ?, ?)
   `);
 
+  const stmtInsertDokumenTeks = db.prepare(`
+    INSERT OR REPLACE INTO dokumen_teks (dokumen_id, teks_lengkap, teks_hash, jumlah_kata)
+    VALUES (?, ?, ?, ?)
+  `);
+
   const stmtSelectDokumenAll = db.prepare(`
     SELECT d.*, h.skor, h.klasifikasi, h.analysis_engine,
            h.llm_mode, h.llm_model, h.llm_endpoint_host, h.llm_json_mode,
            h.llm_percobaan, h.llm_durasi_ms, h.llm_kata_terkirim, h.llm_dipotong,
-           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan
+           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan, h.corpus_json
     FROM dokumen d
     LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
     ORDER BY d.created_at DESC
@@ -461,10 +480,35 @@ function createDatabase(config) {
     SELECT d.*, h.skor, h.klasifikasi, h.analysis_engine,
            h.llm_mode, h.llm_model, h.llm_endpoint_host, h.llm_json_mode,
            h.llm_percobaan, h.llm_durasi_ms, h.llm_kata_terkirim, h.llm_dipotong,
-           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan
+           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan, h.corpus_json
     FROM dokumen d
     LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
     WHERE LOWER(d.id) = LOWER(?)
+  `);
+
+  const stmtListCorpusAll = db.prepare(`
+    SELECT d.id AS dokumen_id, d.user_id, d.user_email, d.judul, d.jenis_dokumen, d.created_at,
+           COALESCE(dt.teks_lengkap, d.teks_cuplikan) AS teks_lengkap,
+           dt.teks_hash,
+           COALESCE(dt.jumlah_kata, d.teks_kata) AS jumlah_kata
+    FROM dokumen d
+    LEFT JOIN dokumen_teks dt ON dt.dokumen_id = d.id
+    WHERE COALESCE(dt.teks_lengkap, d.teks_cuplikan) IS NOT NULL
+      AND LENGTH(TRIM(COALESCE(dt.teks_lengkap, d.teks_cuplikan))) > 0
+    ORDER BY d.created_at DESC
+  `);
+
+  const stmtListCorpusExcept = db.prepare(`
+    SELECT d.id AS dokumen_id, d.user_id, d.user_email, d.judul, d.jenis_dokumen, d.created_at,
+           COALESCE(dt.teks_lengkap, d.teks_cuplikan) AS teks_lengkap,
+           dt.teks_hash,
+           COALESCE(dt.jumlah_kata, d.teks_kata) AS jumlah_kata
+    FROM dokumen d
+    LEFT JOIN dokumen_teks dt ON dt.dokumen_id = d.id
+    WHERE LOWER(d.id) <> LOWER(?)
+      AND COALESCE(dt.teks_lengkap, d.teks_cuplikan) IS NOT NULL
+      AND LENGTH(TRIM(COALESCE(dt.teks_lengkap, d.teks_cuplikan))) > 0
+    ORDER BY d.created_at DESC
   `);
 
   const stmtCountDokumen = db.prepare('SELECT COUNT(*) AS total FROM dokumen');
@@ -528,6 +572,7 @@ function createDatabase(config) {
       analysis_engine: row.analysis_engine || null,
       structure_analysis,
       flagged_passages,
+      corpus_similarity: parseJsonOrNull(row.corpus_json),
       document_metadata: {
         user_id: row.user_id || null,
         user_email: row.user_email || null,
@@ -619,6 +664,7 @@ function createDatabase(config) {
       llm.koreksi ? 1 : 0,
       llm.token ? JSON.stringify(llm.token) : null,
       llm.peringatan || null,
+      rekaman.corpus_similarity ? JSON.stringify(rekaman.corpus_similarity) : null,
     );
 
     const struktur = rekaman.structure_analysis || {};
@@ -636,6 +682,15 @@ function createDatabase(config) {
         p.source_reference === undefined ? null : p.source_reference,
       );
     });
+
+    if (rekaman._corpus_teks && rekaman._corpus_teks.teks_lengkap) {
+      stmtInsertDokumenTeks.run(
+        rekaman.id,
+        String(rekaman._corpus_teks.teks_lengkap),
+        String(rekaman._corpus_teks.teks_hash || ''),
+        rekaman._corpus_teks.jumlah_kata ?? teks.jumlah_kata ?? null,
+      );
+    }
   }
 
   /* ---- Migrasi otomatis dari berkas JSON lama + seed bawaan ---- */
@@ -1035,6 +1090,22 @@ function createDatabase(config) {
     return existing;
   }
 
+  function listCorpusDocuments(excludeDokumenId = null) {
+    const exclude = String(excludeDokumenId || '').trim();
+    const rows = exclude ? stmtListCorpusExcept.all(exclude) : stmtListCorpusAll.all();
+    return rows.map((row) => ({
+      dokumen_id: row.dokumen_id,
+      user_id: row.user_id || null,
+      user_email: row.user_email || null,
+      judul: row.judul || '',
+      jenis_dokumen: row.jenis_dokumen || '',
+      created_at: row.created_at || null,
+      teks_lengkap: row.teks_lengkap || '',
+      teks_hash: row.teks_hash || '',
+      jumlah_kata: row.jumlah_kata ?? null,
+    }));
+  }
+
   /**
    * Filter & paging konsisten untuk /api/history, /api/results, dan /api/admin/histories.
    * Isolasi data diterapkan ketat: pengguna non-admin hanya dapat melihat miliknya sendiri,
@@ -1158,6 +1229,7 @@ function createDatabase(config) {
     findResultById,
     insertResult,
     deleteResultById,
+    listCorpusDocuments,
     queryResults,
     getAiConfig,
     hasAiConfig,

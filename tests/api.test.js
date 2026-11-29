@@ -948,3 +948,141 @@ describe('Langganan & Pembayaran Premium (Kuota, Transfer Manual, Midtrans Webho
     assert.equal(downgrade.json.user.is_premium, false);
   });
 });
+
+
+describe('Deteksi Kemiripan Antar-Dokumen (Korpus Internal Hybrid)', () => {
+  let tmpDir;
+  let server;
+  let baseUrl;
+  let cleanup;
+  let tokenA;
+  let tokenB;
+  let tokenC;
+
+  const teksProposalSama = 'Bab I Pendahuluan penelitian ini mengembangkan sistem deteksi plagiarisme proposal tugas akhir berbasis kecerdasan buatan dan perbandingan korpus dokumen lokal di lingkungan perguruan tinggi.';
+  const teksProposalBerbeda = 'Bab III Metodologi eksperimen robotika otonom memanfaatkan sensor lidar untuk pemetaan ruang gudang logistik serta algoritma navigasi jalur terpendek berbasis graf dinamis.';
+
+  async function unggahPdf(token, judul, isiTeks, namaBerkas = 'dokumen.pdf') {
+    const form = new FormData();
+    form.append('judul', judul);
+    form.append('jenis_dokumen', 'Proposal Tugas Akhir');
+    form.append('file', new Blob([buatPdfMinimal(isiTeks)], { type: 'application/pdf' }), namaBerkas);
+    return fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    });
+  }
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-corpus-test-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      LLM_FALLBACK_SIMULASI: 'true',
+      AUTH_SECRET: 'test-corpus-secret-key',
+      RATE_LIMIT_DISABLED: 'true',
+      FREE_QUOTA_PER_MONTH: '10',
+    });
+    cleanup = instance.cleanup;
+    const started = await startServer(instance.app);
+    server = started.server;
+    baseUrl = started.baseUrl;
+
+    for (const [nama, nim, email] of [
+      ['Mahasiswa Pertama', '11243001', 'korpusA@example.com'],
+      ['Mahasiswa Kedua', '11243002', 'korpusB@example.com'],
+      ['Mahasiswa Ketiga', '11243003', 'korpusC@example.com'],
+    ]) {
+      const reg = await fetchJson(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nama, nim, email, password: 'password123' }),
+      });
+      assert.equal(reg.status, 201);
+      const login = await fetchJson(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password: 'password123' }),
+      });
+      assert.equal(login.status, 200);
+      if (email === 'korpusA@example.com') tokenA = login.json.token;
+      else if (email === 'korpusB@example.com') tokenB = login.json.token;
+      else tokenC = login.json.token;
+    }
+  });
+
+  after(async () => {
+    if (server) await stopServer(server);
+    if (cleanup) cleanup();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('Dokumen sama dari pengguna berbeda menaikkan skor menjadi Tinggi, sedangkan revisi sendiri tidak menaikkan skor', async () => {
+    // 1. Mahasiswa A mengunggah dokumen pertama kali (korpus masih kosong)
+    const upA1 = await unggahPdf(tokenA, 'Proposal Deteksi Plagiarisme Asli', teksProposalSama, 'asli-a.pdf');
+    assert.equal(upA1.status, 201);
+    assert.equal(upA1.json.corpus_similarity.skor_korpus, 0);
+    assert.equal(upA1.json.corpus_similarity.dinaikkan_oleh_korpus, false);
+    const skorDasarA = upA1.json.overall_similarity_score;
+    const idDokA1 = upA1.json.id;
+
+    // 2. Mahasiswa A mengunggah revisi teks yang sama -> terdeteksi sebagai revisi_sendiri, TIDAK menaikkan skor plagiarisme
+    const upA2 = await unggahPdf(tokenA, 'Proposal Deteksi Plagiarisme Revisi', teksProposalSama, 'revisi-a.pdf');
+    assert.equal(upA2.status, 201);
+    assert.equal(upA2.json.corpus_similarity.skor_korpus, 0);
+    assert.equal(upA2.json.corpus_similarity.skor_revisi_sendiri, 100);
+    assert.equal(upA2.json.corpus_similarity.revisi_sendiri.length, 1);
+    assert.equal(upA2.json.corpus_similarity.dinaikkan_oleh_korpus, false);
+    assert.equal(upA2.json.overall_similarity_score, skorDasarA);
+    const idDokA2 = upA2.json.id;
+
+    // 3. Mahasiswa B mengunggah dokumen yang sama persis -> skor korpus melonjak ke 100% & klasifikasi Tinggi
+    const upB = await unggahPdf(tokenB, 'Proposal Salinan Mahasiswa B', teksProposalSama, 'salinan-b.pdf');
+    assert.equal(upB.status, 201);
+    assert.equal(upB.json.corpus_similarity.skor_korpus, 100);
+    assert.equal(upB.json.corpus_similarity.dinaikkan_oleh_korpus, true);
+    assert.equal(upB.json.overall_similarity_score, 100);
+    assert.equal(upB.json.classification_level, 'Tinggi');
+    assert.ok(upB.json.corpus_similarity.dokumen_cocok.length >= 1);
+    assert.ok(upB.json.analysis_engine.includes('Korpus Internal'));
+
+    // Privasi: metadata dokumen cocok tidak membocorkan email/NIM Mahasiswa A
+    const cocokPertama = upB.json.corpus_similarity.dokumen_cocok[0];
+    assert.equal(cocokPertama.user_email, undefined);
+    assert.equal(cocokPertama.nim, undefined);
+    assert.equal(JSON.stringify(upB.json.corpus_similarity).includes('korpusA@example.com'), false);
+    assert.equal(JSON.stringify(upB.json.corpus_similarity).includes('11243001'), false);
+
+    // Pastikan hasil tersimpan utuh di SQLite saat dibuka lewat GET /api/results/:id
+    const detailB = await fetchJson(`${baseUrl}/api/results/${upB.json.id}`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(detailB.status, 200);
+    assert.equal(detailB.json.overall_similarity_score, 100);
+    assert.equal(detailB.json.corpus_similarity.skor_korpus, 100);
+
+    // 4. Mahasiswa B mengunggah dokumen dengan topik berbeda -> skor korpus 0%
+    const upBBeda = await unggahPdf(tokenB, 'Proposal Robotika Lidar Mandiri', teksProposalBerbeda, 'unik-b.pdf');
+    assert.equal(upBBeda.status, 201);
+    assert.equal(upBBeda.json.corpus_similarity.skor_korpus, 0);
+    assert.equal(upBBeda.json.corpus_similarity.dokumen_cocok.length, 0);
+
+    // 5. Hapus seluruh dokumen yang berisi teksProposalSama -> Mahasiswa C tidak lagi kena deteksi korpus
+    await fetchJson(`${baseUrl}/api/results/${idDokA1}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    await fetchJson(`${baseUrl}/api/results/${idDokA2}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    await fetchJson(`${baseUrl}/api/results/${upB.json.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+
+    const upC = await unggahPdf(tokenC, 'Proposal Setelah Korpus Dihapus', teksProposalSama, 'baru-c.pdf');
+    assert.equal(upC.status, 201);
+    assert.equal(upC.json.corpus_similarity.skor_korpus, 0);
+  });
+});

@@ -8,9 +8,11 @@ import {
   ClipboardList,
   CloudUpload,
   Cpu,
+  Database,
   Download,
   FileText,
   Hash,
+  History,
   Info,
   ListChecks,
   Loader2,
@@ -113,6 +115,22 @@ function normalize(rec) {
     },
   );
 
+  const rawCorpus = rec?.corpus_similarity && typeof rec.corpus_similarity === 'object'
+    ? rec.corpus_similarity
+    : null;
+  const corpus = rawCorpus
+    ? {
+        skorLlm: Number(rawCorpus.skor_llm) || 0,
+        skorKorpus: Number(rawCorpus.skor_korpus) || 0,
+        skorRevisiSendiri: Number(rawCorpus.skor_revisi_sendiri) || 0,
+        dinaikkanOlehKorpus: rawCorpus.dinaikkan_oleh_korpus === true,
+        totalPembanding: Number(rawCorpus.total_dokumen_pembanding) || 0,
+        jumlahCocok: Number(rawCorpus.jumlah_dokumen_cocok) || 0,
+        dokumenCocok: Array.isArray(rawCorpus.dokumen_cocok) ? rawCorpus.dokumen_cocok : [],
+        revisiSendiri: Array.isArray(rawCorpus.revisi_sendiri) ? rawCorpus.revisi_sendiri : [],
+      }
+    : null;
+
   return {
     id: rec?.id || resultId.value,
     score: Number.isNaN(score) ? 0 : score,
@@ -132,6 +150,7 @@ function normalize(rec) {
     },
     structure,
     findings: findingsList,
+    corpus,
   };
 }
 
@@ -325,6 +344,103 @@ watch(resultId, load, { immediate: true });
           </dl>
         </section>
 
+        <!-- Perbandingan Korpus Internal (Dokumen Pembanding) -->
+        <section v-if="record.corpus" class="card print-card p-5 sm:p-6">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-2">
+              <span class="grid h-9 w-9 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
+                <Database class="h-5 w-5" />
+              </span>
+              <div>
+                <h2 class="text-sm font-bold text-slate-900">Perbandingan Korpus Internal</h2>
+                <p class="text-xs text-slate-500">
+                  Dibandingkan terhadap {{ record.corpus.totalPembanding }} dokumen pembanding di database.
+                </p>
+              </div>
+            </div>
+            <SimilarityBadge :score="record.corpus.skorKorpus" />
+          </div>
+
+          <div
+            v-if="record.corpus.dinaikkanOlehKorpus"
+            class="mt-4 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-relaxed text-rose-800"
+          >
+            <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+            <span>
+              <strong>Terdeteksi kemiripan antar-dokumen:</strong> Skor akhir dinaikkan dari
+              <strong>{{ record.corpus.skorLlm }}%</strong> (AI) menjadi
+              <strong>{{ Math.round(record.score) }}%</strong> berdasarkan kecocokan
+              <strong>{{ record.corpus.skorKorpus }}%</strong> terhadap dokumen pengguna lain di database internal.
+            </span>
+          </div>
+
+          <div v-if="record.corpus.dokumenCocok.length" class="mt-4 space-y-3">
+            <p class="text-xs font-semibold uppercase tracking-wide text-slate-400">
+              Dokumen Pembanding yang Cocok ({{ record.corpus.jumlahCocok }})
+            </p>
+            <article
+              v-for="doc in record.corpus.dokumenCocok"
+              :key="doc.dokumen_id"
+              class="rounded-2xl border border-slate-200 bg-slate-50/70 p-4"
+            >
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div class="min-w-0 flex-1">
+                  <h3 class="text-sm font-bold text-slate-900">{{ doc.judul }}</h3>
+                  <p class="mt-0.5 text-xs text-slate-500">
+                    {{ doc.jenis_dokumen }} &middot; ID {{ doc.dokumen_id }}
+                    <template v-if="doc.created_at"> &middot; {{ formatDateTime(doc.created_at) }}</template>
+                  </p>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <SimilarityBadge :score="doc.persentase" />
+                  <span :class="badge('slate')">Jaccard {{ doc.jaccard }}%</span>
+                </div>
+              </div>
+
+              <div v-if="Array.isArray(doc.kutipan_cocok) && doc.kutipan_cocok.length" class="mt-3 space-y-2">
+                <blockquote
+                  v-for="(q, qIdx) in doc.kutipan_cocok"
+                  :key="qIdx"
+                  class="rounded-xl border border-slate-200/80 bg-white px-3.5 py-2.5 text-xs leading-relaxed text-slate-700"
+                >
+                  <span class="mr-1.5 font-bold text-rose-600">[{{ q.similarity_percentage }}%]</span>
+                  “{{ q.text }}”
+                </blockquote>
+              </div>
+            </article>
+          </div>
+
+          <div
+            v-else
+            class="mt-4 flex items-center gap-2.5 rounded-xl border border-emerald-200/70 bg-emerald-50/60 px-3.5 py-3 text-xs text-emerald-800"
+          >
+            <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-600" />
+            <span>
+              Tidak ditemukan kemiripan signifikan terhadap dokumen milik pengguna lain pada database internal.
+            </span>
+          </div>
+
+          <div
+            v-if="record.corpus.revisiSendiri.length"
+            class="mt-4 rounded-xl border border-sky-200/80 bg-sky-50/70 p-3.5"
+          >
+            <div class="flex items-center gap-1.5 text-xs font-bold text-sky-900">
+              <History class="h-3.5 w-3.5 text-sky-600" />
+              Revisi Dokumen Milik Sendiri (Tidak Menaikkan Skor Plagiarisme)
+            </div>
+            <ul class="mt-2 space-y-1.5">
+              <li
+                v-for="rev in record.corpus.revisiSendiri"
+                :key="rev.dokumen_id"
+                class="flex flex-wrap items-center justify-between gap-2 text-xs text-sky-800"
+              >
+                <span class="font-medium">{{ rev.judul }} <span class="text-sky-600">({{ rev.dokumen_id }})</span></span>
+                <span :class="badge('blue')">{{ rev.persentase }}% mirip</span>
+              </li>
+            </ul>
+          </div>
+        </section>
+
         <!-- Temuan -->
         <section class="card print-card p-5 sm:p-6">
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -442,6 +558,21 @@ watch(resultId, load, { immediate: true });
               <dt class="text-slate-500">Bagian ditandai</dt>
               <dd class="font-bold text-slate-700">{{ record.findings.length }}</dd>
             </div>
+            <template v-if="record.corpus">
+              <div class="flex items-center justify-between gap-3 border-t border-slate-100 pt-2">
+                <dt class="text-slate-500">Skor analisis AI</dt>
+                <dd class="font-semibold text-slate-700">{{ record.corpus.skorLlm }}%</dd>
+              </div>
+              <div class="flex items-center justify-between gap-3">
+                <dt class="text-slate-500">Skor korpus internal</dt>
+                <dd
+                  class="font-bold"
+                  :class="record.corpus.skorKorpus >= 50 ? 'text-rose-600' : record.corpus.skorKorpus >= 20 ? 'text-amber-600' : 'text-emerald-600'"
+                >
+                  {{ record.corpus.skorKorpus }}%
+                </dd>
+              </div>
+            </template>
           </dl>
 
           <p class="mt-4 flex items-start gap-1.5 rounded-xl bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-800">

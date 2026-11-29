@@ -12,8 +12,11 @@ API dengan **JSON mode / structured output**.
 ## Fitur Utama
 
 - **Ekstraksi teks nyata** — PDF via `pdf-parse`, DOCX via `mammoth`.
-- **Analisis LLM** — kirim teks dokumen ke LLM, balas JSON terstruktur
-  (skor kemiripan, klasifikasi, bagian bermasalah, saran).
+- **Analisis LLM + Korpus Internal (Hybrid)** — kirim teks dokumen ke LLM
+  (balas JSON terstruktur: skor kemiripan, klasifikasi, bagian bermasalah,
+  struktur dokumen) sekaligus bandingkan teks terhadap seluruh dokumen lain di
+  database SQLite (*n-gram shingling* Containment + Jaccard) tanpa menaikkan
+  skor palsu untuk revisi milik akun sendiri.
 - **Autentikasi** — daftar/masuk akun mahasiswa & Administrator, token sesi
   HMAC-SHA256; kata sandi disimpan sebagai hash `scrypt` (bukan teks biasa).
 - **Riwayat pemeriksaan** — daftar/detail/hapus hasil, filter NIM, klasifikasi,
@@ -255,7 +258,7 @@ berperan Administrator.
 - Format diterima: `.pdf`, `.doc`, `.docx` (`.doc` Word 97-2003 ditolak saat
   ekstraksi — konversi ke PDF/DOCX).
 - Minimal 10 kata berhasil diekstraksi (berkas hasil pemindaian/gambar ditolak).
-- Batas ukuran berkas sesuai konfigurasi (bawaan 10 MB, maksimum panel 50 MB).
+- Batas ukuran berkas sesuai paket & konfigurasi panel (Gratis hingga 50 MB, Premium hingga 100 MB).
 
 ### Klasifikasi
 
@@ -264,7 +267,7 @@ Pengaturan AI (`ambangSedang` / `ambangTinggi`).
 
 ---
 
-## Deployment (Docker & CI)
+## Deployment (Docker, Render & CI)
 
 Build dan jalankan container produksi (dengan volume persisten untuk SQLite dan berkas unggahan):
 
@@ -275,6 +278,8 @@ docker run -d --name deteksi-plagiarisme -p 3000:3000 `
   --env-file .env `
   deteksi-plagiarisme
 ```
+
+Untuk deploy cepat di **Render.com** (Docker), gunakan Blueprint `render.yaml` yang tersedia di root repo, isi environment variable rahasia (`LLM_API_KEY`, `MIDTRANS_SERVER_KEY`, `MIDTRANS_CLIENT_KEY`, `CORS_ORIGIN`), lalu arahkan *Payment Notification URL* Midtrans ke `https://<domain-render>/api/payments/webhook`.
 
 Workflow CI di `.github/workflows/ci.yml` otomatis menjalankan `npm test` dan `npm run build` pada setiap push/PR.
 

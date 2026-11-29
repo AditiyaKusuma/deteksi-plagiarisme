@@ -21,6 +21,7 @@ function createDocumentsRouter({
   aiConfigService,
   extractorService,
   llmService,
+  corpusSimilarityService,
   paymentService,
 }) {
   const router = express.Router();
@@ -118,15 +119,50 @@ function createDocumentsRouter({
         jenis_dokumen: jenisDokumen,
       }, ekstraksi, req);
 
-      console.log(`[analisis] ${info.label} | skor ${analisis.overall_similarity_score}% `
-        + `(${analisis.classification_level}) | ${analisis.flagged_passages.length} temuan `
+      const pengaturan = aiConfigService.konfigLlm();
+
+      let analisisAkhir = analisis;
+      let teksKorpusSimpan = null;
+      let engineLabel = info.label;
+
+      if (corpusSimilarityService) {
+        const hasilKorpus = corpusSimilarityService.analisisKemiripanKorpus({
+          teks: ekstraksi.teks,
+          userId: akun.id || null,
+          userEmail: akun.email || null,
+        });
+        const { analisisGabungan, ringkasanKorpus } = corpusSimilarityService.gabungkanDenganAnalisisLlm({
+          analisis,
+          corpus: hasilKorpus,
+          klasifikasiFn: aiConfigService.klasifikasiIndikasi,
+          tampilSumber: pengaturan.tampilSumber,
+        });
+        analisisAkhir = analisisGabungan;
+        teksKorpusSimpan = {
+          teks_lengkap: corpusSimilarityService.potongTeksKorpus(ekstraksi.teks),
+          teks_hash: hasilKorpus.teks_hash,
+          jumlah_kata: ekstraksi.kata,
+        };
+        if (ringkasanKorpus.skor_korpus > 0) {
+          engineLabel = `${info.label} + Korpus Internal`;
+        }
+        console.log(`[korpus] pembanding=${ringkasanKorpus.total_dokumen_pembanding} `
+          + `| skor_korpus=${ringkasanKorpus.skor_korpus}% `
+          + `| cocok=${ringkasanKorpus.jumlah_dokumen_cocok}`
+          + (ringkasanKorpus.skor_revisi_sendiri > 0
+            ? ` | revisi_sendiri=${ringkasanKorpus.skor_revisi_sendiri}%`
+            : ''));
+      }
+
+      console.log(`[analisis] ${engineLabel} | skor ${analisisAkhir.overall_similarity_score}% `
+        + `(${analisisAkhir.classification_level}) | ${analisisAkhir.flagged_passages.length} temuan `
         + `| ${info.durasi_ms} ms${info.peringatan ? ` | peringatan: ${info.peringatan}` : ''}`);
 
       const rekaman = {
-        ...analisis,
+        ...analisisAkhir,
         id: buatIdHasil(waktuProses),
         created_at: waktuProses.toISOString(),
-        analysis_engine: info.label,
+        analysis_engine: engineLabel,
         llm: {
           mode: info.mode,
           model: info.model,
@@ -151,7 +187,6 @@ function createDocumentsRouter({
         },
       };
 
-      const pengaturan = aiConfigService.konfigLlm();
       if (!pengaturan.tampilSumber && Array.isArray(rekaman.flagged_passages)) {
         rekaman.flagged_passages = rekaman.flagged_passages.map((temuan) => ({
           ...temuan,
@@ -160,7 +195,7 @@ function createDocumentsRouter({
       }
 
       if (pengaturan.simpanRiwayat) {
-        db.insertResult(rekaman);
+        db.insertResult(teksKorpusSimpan ? { ...rekaman, _corpus_teks: teksKorpusSimpan } : rekaman);
       } else {
         console.log('[simpan] simpanRiwayat=false -> hasil tidak dimasukkan ke riwayat.');
       }

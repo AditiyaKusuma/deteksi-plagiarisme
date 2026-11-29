@@ -19,6 +19,7 @@ const { createAiConfigService } = require('./services/aiConfig');
 const { createLlmService } = require('./services/llm');
 const { createCorpusSimilarityService } = require('./services/corpusSimilarity');
 const { createPaymentService } = require('./services/payment');
+const { createGoogleAuthService } = require('./services/googleAuth');
 const { createApiRouter } = require('./routes');
 
 const JALUR_INTERNAL = [
@@ -41,7 +42,7 @@ const EKSTENSI_ASET = /\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2
  * Factory aplikasi Express modular. Memungkinkan instansiasi terisolasi untuk
  * produksi (server.js) maupun automated test (tests/*.test.js).
  */
-function createApp(configOverrides = {}) {
+function createApp(configOverrides = {}, serviceOverrides = {}) {
   const config = loadConfig(configOverrides);
   const db = createDatabase(config);
   const tokenService = createTokenService(config);
@@ -52,6 +53,10 @@ function createApp(configOverrides = {}) {
   const llmService = createLlmService({ config, aiConfigService, extractorService });
   const corpusSimilarityService = createCorpusSimilarityService({ db });
   const paymentService = createPaymentService({ config, db, aiConfigService });
+  const googleAuthService = createGoogleAuthService({
+    config,
+    customVerifier: serviceOverrides.googleVerifier || null,
+  });
 
   const apiLimiter = createRateLimiter({
     windowMs: config.RATE_LIMIT_WINDOW_MS,
@@ -129,6 +134,7 @@ function createApp(configOverrides = {}) {
     llmService,
     corpusSimilarityService,
     paymentService,
+    googleAuthService,
   });
 
   app.use('/api', apiLimiter, apiRouter);

@@ -6,6 +6,21 @@ const { ambilField, buatIdPengguna } = require('../utils/helpers');
 const { hashPassword, periksaPassword, hashToken } = require('../utils/security');
 const { SESSION_COOKIE_NAME } = require('../middlewares/auth');
 
+const GOOGLE_ONLY_SENTINEL = '!google_oauth_only!';
+
+function hasManualPassword(user) {
+  return String(user?.password_hash || '').startsWith('scrypt$');
+}
+
+function sanitizeGoogleName(namaRaw, email) {
+  let nama = String(namaRaw || '').replace(/\s+/g, ' ').trim();
+  if (nama.length < 3) {
+    const prefix = String(email || '').split('@')[0].replace(/[._-]+/g, ' ').trim();
+    nama = prefix.length >= 3 ? prefix : 'Pengguna Google';
+  }
+  return nama.slice(0, 60);
+}
+
 function setSessionCookie(req, res, token, ttlMs) {
   const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
   res.cookie(SESSION_COOKIE_NAME, token, {
@@ -41,14 +56,57 @@ function publikPengguna(user) {
     paket: isPremium ? 'Premium' : 'Gratis',
     is_premium: isPremium,
     premium_berakhir: isPremium ? user.premium_berakhir : null,
+    google_linked: Boolean(user.google_id),
+    avatar_url: user.avatar_url || null,
+    has_password: hasManualPassword(user),
     dibuat: user.dibuat || null,
     terakhir_masuk: user.terakhir_masuk || null,
   };
 }
 
-function createAuthRouter({ config, db, tokenService, authMiddleware, authLimiter }) {
+function createAuthRouter({ config, db, tokenService, authMiddleware, authLimiter, googleAuthService }) {
   const router = express.Router();
   const { wajibLogin } = authMiddleware;
+
+  function buatResponsLogin(req, res, pengguna, extra = {}, statusCode = 200) {
+    const sekarang = new Date().toISOString();
+    db.updateLastLogin(pengguna.id, sekarang);
+    const updatedUser = { ...pengguna, terakhir_masuk: sekarang };
+
+    const { token, payload } = tokenService.buatTokenSesi(updatedUser);
+    setSessionCookie(req, res, token, config.AUTH_TTL_MS);
+
+    return res.status(statusCode).json({
+      status: 'success',
+      message: extra.message || `Selamat datang, ${updatedUser.nama}.`,
+      token,
+      tipe: 'Bearer',
+      kedaluwarsa: new Date(payload.exp).toISOString(),
+      user: publikPengguna(updatedUser),
+      sesi: {
+        nama: updatedUser.nama,
+        nim: updatedUser.nim || '',
+        email: updatedUser.email,
+        peran: updatedUser.peran,
+        avatar_url: updatedUser.avatar_url || null,
+        google_linked: Boolean(updatedUser.google_id),
+        masuk: new Date(payload.iat).toISOString(),
+      },
+      ...extra,
+    });
+  }
+
+  /* ---------------------- GET /api/auth/providers -------------------------- */
+  router.get('/auth/providers', (req, res) => {
+    const enabled = Boolean(googleAuthService && googleAuthService.isConfigured());
+    res.json({
+      status: 'success',
+      google: {
+        enabled,
+        client_id: config.GOOGLE_CLIENT_ID || null,
+      },
+    });
+  });
 
   /* -------------------- POST /api/auth/register (UC-01) -------------------- */
   router.post('/auth/register', authLimiter, (req, res, next) => {
@@ -83,7 +141,7 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
           + 'Silakan masuk atau gunakan email lain.', { email });
       }
 
-      const pengguna = {
+      const pengguna = db.createUser({
         id: buatIdPengguna(),
         nama,
         nim: nim || null,
@@ -91,11 +149,12 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
         password_hash: hashPassword(sandi),
         peran: config.PERAN_MAHASISWA,
         status: config.STATUS_AKTIF,
+        google_id: null,
+        avatar_url: null,
         dibuat: new Date().toISOString(),
         terakhir_masuk: null,
-      };
+      });
 
-      db.createUser(pengguna);
       console.log(`[auth] pendaftaran baru: ${pengguna.email} (${pengguna.peran})`);
 
       res.status(201).json({
@@ -122,7 +181,20 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
 
       const pengguna = db.findUserByEmail(email);
 
-      if (!pengguna || !periksaPassword(sandi, pengguna.password_hash)) {
+      if (!pengguna) {
+        console.warn(`[auth] gagal masuk: ${email || '(email kosong)'}`);
+        throw new AppError(401, 'Data akun tidak sesuai. Periksa kembali email dan password.');
+      }
+
+      if (!hasManualPassword(pengguna)) {
+        throw new AppError(
+          401,
+          'Akun ini terdaftar menggunakan Google dan belum memiliki password manual. '
+            + 'Silakan masuk dengan Google atau buat password lewat fitur Lupa Password.',
+        );
+      }
+
+      if (!periksaPassword(sandi, pengguna.password_hash)) {
         console.warn(`[auth] gagal masuk: ${email || '(email kosong)'}`);
         throw new AppError(401, 'Data akun tidak sesuai. Periksa kembali email dan password.');
       }
@@ -130,36 +202,204 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
         throw new AppError(403, 'Akun ini sedang tidak aktif. Hubungi Administrator.');
       }
       if (peranDiminta && peranDiminta !== String(pengguna.peran).toLowerCase()) {
+        if (pengguna.peran === config.PERAN_ADMIN) {
+          throw new AppError(
+            403,
+            'Akun Administrator tidak dapat masuk melalui halaman pengguna. '
+              + 'Gunakan halaman login khusus Administrator.',
+            { peran: pengguna.peran },
+          );
+        }
         throw new AppError(403, `Akun ini berperan ${pengguna.peran}, bukan ${peranDiminta}.`, {
           peran: pengguna.peran,
         });
       }
 
-      const sekarang = new Date().toISOString();
-      db.updateLastLogin(pengguna.id, sekarang);
-      pengguna.terakhir_masuk = sekarang;
-
-      const { token, payload } = tokenService.buatTokenSesi(pengguna);
-      setSessionCookie(req, res, token, config.AUTH_TTL_MS);
       console.log(`[auth] masuk: ${pengguna.email} (${pengguna.peran})`);
+      return buatResponsLogin(req, res, pengguna);
+    } catch (err) {
+      return next(err);
+    }
+  });
 
-      res.json({
+  /* -------------------- POST /api/auth/google (OAuth) ---------------------- */
+  router.post('/auth/google', authLimiter, async (req, res, next) => {
+    try {
+      const body = req.body || {};
+      const credential = ambilField(body, 'credential', 'id_token', 'idToken');
+
+      const googleUser = await googleAuthService.verifyIdToken(credential);
+
+      let pengguna = db.findUserByGoogleId(googleUser.googleId)
+        || db.findUserByEmail(googleUser.email);
+
+      let isNewUser = false;
+
+      if (pengguna) {
+        if (pengguna.peran === config.PERAN_ADMIN) {
+          throw new AppError(
+            403,
+            'Akun Administrator tidak dapat masuk melalui halaman pengguna. '
+              + 'Gunakan halaman login khusus Administrator.',
+          );
+        }
+        if (String(pengguna.status) !== config.STATUS_AKTIF) {
+          throw new AppError(403, 'Akun ini sedang tidak aktif. Hubungi Administrator.');
+        }
+
+        if (!pengguna.google_id || (googleUser.avatarUrl && pengguna.avatar_url !== googleUser.avatarUrl)) {
+          pengguna = db.linkUserGoogle(pengguna.id, {
+            google_id: googleUser.googleId,
+            avatar_url: googleUser.avatarUrl,
+          });
+        }
+        console.log(`[auth] masuk Google: ${pengguna.email}`);
+      } else {
+        isNewUser = true;
+        pengguna = db.createUser({
+          id: buatIdPengguna(),
+          nama: sanitizeGoogleName(googleUser.nama, googleUser.email),
+          nim: null,
+          email: googleUser.email,
+          password_hash: GOOGLE_ONLY_SENTINEL,
+          peran: config.PERAN_MAHASISWA,
+          status: config.STATUS_AKTIF,
+          google_id: googleUser.googleId,
+          avatar_url: googleUser.avatarUrl,
+          dibuat: new Date().toISOString(),
+          terakhir_masuk: null,
+        });
+        console.log(`[auth] pendaftaran & masuk Google: ${pengguna.email}`);
+      }
+
+      return buatResponsLogin(
+        req,
+        res,
+        pengguna,
+        {
+          is_new_user: isNewUser,
+          message: isNewUser
+            ? `Akun berhasil dibuat dan terhubung dengan Google. Selamat datang, ${pengguna.nama}.`
+            : `Selamat datang kembali, ${pengguna.nama}.`,
+        },
+        isNewUser ? 201 : 200,
+      );
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  /* ------------ POST /api/auth/forgot-password/google-verify --------------- */
+  router.post('/auth/forgot-password/google-verify', authLimiter, async (req, res, next) => {
+    try {
+      const body = req.body || {};
+      const credential = ambilField(body, 'credential', 'id_token', 'idToken');
+
+      const googleUser = await googleAuthService.verifyIdToken(credential);
+
+      let pengguna = db.findUserByGoogleId(googleUser.googleId)
+        || db.findUserByEmail(googleUser.email);
+
+      if (!pengguna) {
+        throw new AppError(
+          404,
+          `Email ${googleUser.email} belum terdaftar di sistem. `
+            + 'Silakan daftar langsung menggunakan akun Google.',
+          { email: googleUser.email },
+        );
+      }
+
+      if (pengguna.peran === config.PERAN_ADMIN) {
+        throw new AppError(
+          403,
+          'Reset password melalui Google hanya tersedia untuk akun Mahasiswa.',
+        );
+      }
+
+      if (String(pengguna.status) !== config.STATUS_AKTIF) {
+        throw new AppError(403, 'Akun ini sedang tidak aktif. Hubungi Administrator.');
+      }
+
+      if (!pengguna.google_id || (googleUser.avatarUrl && pengguna.avatar_url !== googleUser.avatarUrl)) {
+        pengguna = db.linkUserGoogle(pengguna.id, {
+          google_id: googleUser.googleId,
+          avatar_url: googleUser.avatarUrl,
+        });
+      }
+
+      const { token: resetToken, payload } = tokenService.buatTokenResetPassword(pengguna);
+      console.log(`[auth] verifikasi lupa password via Google: ${pengguna.email}`);
+
+      return res.json({
         status: 'success',
-        message: `Selamat datang, ${pengguna.nama}.`,
-        token,
-        tipe: 'Bearer',
+        message: 'Akun Google berhasil diverifikasi. Silakan buat password barumu.',
+        reset_token: resetToken,
         kedaluwarsa: new Date(payload.exp).toISOString(),
-        user: publikPengguna(pengguna),
-        sesi: {
+        user: {
           nama: pengguna.nama,
-          nim: pengguna.nim || '',
           email: pengguna.email,
-          peran: pengguna.peran,
-          masuk: new Date(payload.iat).toISOString(),
+          avatar_url: pengguna.avatar_url || null,
         },
       });
     } catch (err) {
-      next(err);
+      return next(err);
+    }
+  });
+
+  /* ---------------- POST /api/auth/forgot-password/reset ------------------- */
+  router.post('/auth/forgot-password/reset', authLimiter, (req, res, next) => {
+    try {
+      const body = req.body || {};
+      const resetToken = ambilField(body, 'reset_token', 'resetToken', 'token');
+      const sandiBaru = String(body.new_password ?? body.password_baru ?? body.password ?? '');
+
+      if (!resetToken) {
+        throw new AppError(400, 'Token verifikasi reset password wajib disertakan.');
+      }
+
+      const payload = tokenService.bacaTokenResetPassword(resetToken);
+      if (!payload) {
+        throw new AppError(
+          401,
+          'Sesi verifikasi reset password tidak valid atau sudah kedaluwarsa. '
+            + 'Silakan verifikasi ulang dengan akun Google.',
+        );
+      }
+
+      const tokenDigest = hashToken(resetToken);
+      if (db.isTokenRevoked(tokenDigest)) {
+        throw new AppError(
+          401,
+          'Token reset password ini sudah pernah digunakan. Silakan verifikasi ulang dengan akun Google.',
+        );
+      }
+
+      if (sandiBaru.length < 8) {
+        throw new AppError(400, 'Password baru minimal 8 karakter.', { field: 'new_password' });
+      }
+
+      const pengguna = db.findUserById(payload.sub);
+      if (!pengguna) {
+        throw new AppError(404, 'Akun pengguna tidak ditemukan.');
+      }
+      if (pengguna.peran === config.PERAN_ADMIN) {
+        throw new AppError(403, 'Reset password melalui Google hanya tersedia untuk akun Mahasiswa.');
+      }
+      if (String(pengguna.status) !== config.STATUS_AKTIF) {
+        throw new AppError(403, 'Akun ini sedang tidak aktif. Hubungi Administrator.');
+      }
+
+      db.updateUserPassword(pengguna.id, hashPassword(sandiBaru));
+      db.revokeToken(tokenDigest, payload.exp);
+      console.log(`[auth] reset password via Google selesai: ${pengguna.email}`);
+
+      return res.json({
+        status: 'success',
+        message: 'Password berhasil diatur ulang. Silakan masuk dengan password barumu.',
+        email: pengguna.email,
+      });
+    } catch (err) {
+      return next(err);
     }
   });
 
@@ -220,17 +460,23 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
       const body = req.body || {};
       const sandiLama = String(body.current_password ?? body.password_lama ?? body.old_password ?? '');
       const sandiBaru = String(body.new_password ?? body.password_baru ?? '');
+      const punyaSandiManual = hasManualPassword(req.pengguna);
 
-      if (!sandiLama || !sandiBaru) {
-        throw new AppError(400, 'Password saat ini dan password baru wajib diisi.');
+      if (punyaSandiManual) {
+        if (!sandiLama || !sandiBaru) {
+          throw new AppError(400, 'Password saat ini dan password baru wajib diisi.');
+        }
+        if (!periksaPassword(sandiLama, req.pengguna.password_hash)) {
+          throw new AppError(401, 'Password saat ini tidak sesuai.', { field: 'current_password' });
+        }
+      } else if (!sandiBaru) {
+        throw new AppError(400, 'Password baru wajib diisi.', { field: 'new_password' });
       }
-      if (!periksaPassword(sandiLama, req.pengguna.password_hash)) {
-        throw new AppError(401, 'Password saat ini tidak sesuai.', { field: 'current_password' });
-      }
+
       if (sandiBaru.length < 8) {
         throw new AppError(400, 'Password baru minimal 8 karakter.', { field: 'new_password' });
       }
-      if (sandiBaru === sandiLama) {
+      if (punyaSandiManual && sandiBaru === sandiLama) {
         throw new AppError(400, 'Password baru harus berbeda dari password saat ini.', { field: 'new_password' });
       }
 
@@ -244,7 +490,9 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
 
       res.json({
         status: 'success',
-        message: 'Password berhasil diperbarui.',
+        message: punyaSandiManual
+          ? 'Password berhasil diperbarui.'
+          : 'Password manual berhasil dibuat. Sekarang kamu juga bisa masuk dengan email & password.',
         token,
         kedaluwarsa: new Date(payload.exp).toISOString(),
         user: publikPengguna(diperbarui),

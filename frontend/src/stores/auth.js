@@ -24,6 +24,12 @@ export async function loginAccount(email, password, role) {
   return data;
 }
 
+export async function loginWithGoogleAccount(credential) {
+  const data = await api.loginWithGoogle(credential);
+  refreshAuth();
+  return data;
+}
+
 export function registerAccount(payload) {
   return api.register(payload);
 }

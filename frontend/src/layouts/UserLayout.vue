@@ -22,8 +22,8 @@ import UserNavbar from '@/components/UserNavbar.vue';
           <RouterLink to="/riwayat" class="font-medium text-slate-600 hover:text-brand-700">
             Riwayat
           </RouterLink>
-          <RouterLink to="/login-admin" class="font-medium text-slate-600 hover:text-brand-700">
-            Masuk Admin
+          <RouterLink to="/langganan" class="font-medium text-slate-600 hover:text-brand-700">
+            Premium
           </RouterLink>
         </div>
       </div>

@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS pengguna (
   status            TEXT NOT NULL,
   paket             TEXT NOT NULL DEFAULT 'Gratis',
   premium_berakhir  TEXT,
+  google_id         TEXT,
+  avatar_url        TEXT,
   dibuat            TEXT,
   terakhir_masuk    TEXT
 );
@@ -207,6 +209,8 @@ function toPlainUser(row) {
     status: row.status,
     paket: row.paket || 'Gratis',
     premium_berakhir: row.premium_berakhir || null,
+    google_id: row.google_id || null,
+    avatar_url: row.avatar_url || null,
     dibuat: row.dibuat || null,
     terakhir_masuk: row.terakhir_masuk || null,
   };
@@ -309,6 +313,13 @@ function createDatabase(config) {
   if (!userCols.has('premium_berakhir')) {
     db.exec('ALTER TABLE pengguna ADD COLUMN premium_berakhir TEXT');
   }
+  if (!userCols.has('google_id')) {
+    db.exec('ALTER TABLE pengguna ADD COLUMN google_id TEXT');
+  }
+  if (!userCols.has('avatar_url')) {
+    db.exec('ALTER TABLE pengguna ADD COLUMN avatar_url TEXT');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_pengguna_google_id ON pengguna(google_id)');
 
   // Migrasi kolom corpus_json pada hasil_analisis untuk database yang sudah ada
   const hasilCols = new Set(db.prepare('PRAGMA table_info(hasil_analisis)').all().map((c) => c.name));
@@ -330,8 +341,8 @@ function createDatabase(config) {
 
   /* ---- Statements ---- */
   const stmtInsertUser = db.prepare(`
-    INSERT INTO pengguna (id, nama, nim, email, password_hash, peran, status, dibuat, terakhir_masuk)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO pengguna (id, nama, nim, email, password_hash, peran, status, google_id, avatar_url, dibuat, terakhir_masuk)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtInsertUserIgnore = db.prepare(`
     INSERT OR IGNORE INTO pengguna (id, nama, nim, email, password_hash, peran, status, dibuat, terakhir_masuk)
@@ -341,9 +352,11 @@ function createDatabase(config) {
   const stmtCountUsers = db.prepare('SELECT COUNT(*) AS total FROM pengguna');
   const stmtFindUserById = db.prepare('SELECT * FROM pengguna WHERE id = ?');
   const stmtFindUserByEmail = db.prepare('SELECT * FROM pengguna WHERE LOWER(email) = LOWER(?)');
+  const stmtFindUserByGoogleId = db.prepare('SELECT * FROM pengguna WHERE google_id = ?');
   const stmtUpdateLastLogin = db.prepare('UPDATE pengguna SET terakhir_masuk = ? WHERE id = ?');
   const stmtUpdateUserProfile = db.prepare('UPDATE pengguna SET nama = ?, nim = ? WHERE id = ?');
   const stmtUpdateUserPassword = db.prepare('UPDATE pengguna SET password_hash = ? WHERE id = ?');
+  const stmtLinkUserGoogle = db.prepare('UPDATE pengguna SET google_id = ?, avatar_url = COALESCE(?, avatar_url) WHERE id = ?');
   const stmtUpdateUserStatus = db.prepare('UPDATE pengguna SET status = ? WHERE id = ?');
   const stmtUpdateUserRole = db.prepare('UPDATE pengguna SET peran = ? WHERE id = ?');
   const stmtUpdateUserSubscription = db.prepare(
@@ -729,6 +742,8 @@ function createDatabase(config) {
           hashPassword('aditiya123'),
           config.PERAN_MAHASISWA,
           config.STATUS_AKTIF,
+          null,
+          null,
           sekarang,
           null,
         );
@@ -740,6 +755,8 @@ function createDatabase(config) {
           hashPassword('admin123'),
           config.PERAN_ADMIN,
           config.STATUS_AKTIF,
+          null,
+          null,
           sekarang,
           null,
         );
@@ -867,6 +884,12 @@ function createDatabase(config) {
     return toPlainUser(stmtFindUserByEmail.get(kunci));
   }
 
+  function findUserByGoogleId(googleId) {
+    const kunci = String(googleId || '').trim();
+    if (!kunci) return null;
+    return toPlainUser(stmtFindUserByGoogleId.get(kunci));
+  }
+
   function createUser(user) {
     stmtInsertUser.run(
       user.id,
@@ -876,10 +899,17 @@ function createDatabase(config) {
       user.password_hash,
       user.peran,
       user.status,
+      user.google_id || null,
+      user.avatar_url || null,
       user.dibuat,
       user.terakhir_masuk || null,
     );
-    return user;
+    return findUserById(user.id) || user;
+  }
+
+  function linkUserGoogle(id, { google_id, avatar_url = null }) {
+    stmtLinkUserGoogle.run(String(google_id || '').trim() || null, avatar_url || null, id);
+    return findUserById(id);
   }
 
   function updateLastLogin(id, isoTime) {
@@ -1203,7 +1233,9 @@ function createDatabase(config) {
     countUsers,
     findUserById,
     findUserByEmail,
+    findUserByGoogleId,
     createUser,
+    linkUserGoogle,
     updateLastLogin,
     updateUserProfile,
     updateUserPassword,

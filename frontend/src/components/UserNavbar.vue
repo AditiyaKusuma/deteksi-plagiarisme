@@ -11,7 +11,6 @@ import {
   LogIn,
   LogOut,
   Menu,
-  ShieldCheck,
   UserRound,
   X,
 } from 'lucide-vue-next';
@@ -32,6 +31,7 @@ const menuItemClass =
 
 const nama = computed(() => auth.session?.nama || 'Pengguna');
 const email = computed(() => auth.session?.email || '');
+const avatarUrl = computed(() => auth.session?.avatar_url || null);
 const avatar = computed(() => initials(nama.value));
 
 const navItems = [
@@ -112,7 +112,15 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick));
               aria-haspopup="menu"
               @click.stop="userOpen = !userOpen"
             >
+              <img
+                v-if="avatarUrl"
+                :src="avatarUrl"
+                :alt="nama"
+                referrerpolicy="no-referrer"
+                class="h-8 w-8 rounded-full object-cover ring-1 ring-slate-200"
+              />
               <span
+                v-else
                 class="grid h-8 w-8 place-items-center rounded-full bg-brand-600 text-xs font-bold text-white"
               >
                 {{ avatar }}
@@ -178,10 +186,6 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick));
                   <LayoutDashboard class="h-4 w-4" />
                   Panel Admin
                 </RouterLink>
-                <RouterLink to="/login-admin" :class="menuItemClass" role="menuitem">
-                  <ShieldCheck class="h-4 w-4" />
-                  Masuk sebagai Admin
-                </RouterLink>
 
                 <div class="my-1 border-t border-slate-100"></div>
                 <button
@@ -202,7 +206,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick));
             <LogIn class="h-4 w-4" />
             Masuk
           </RouterLink>
-          <RouterLink to="/login" :class="btn('primary', 'sm')">
+          <RouterLink to="/login?tab=daftar" :class="btn('primary', 'sm')">
             <UserRound class="h-4 w-4" />
             Daftar
           </RouterLink>

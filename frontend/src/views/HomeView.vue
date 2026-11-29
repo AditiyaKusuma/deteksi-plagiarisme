@@ -188,9 +188,12 @@ const levels = [
             </RouterLink>
           </div>
 
-          <p class="mt-5 flex items-center gap-1.5 text-xs text-slate-500">
+          <p class="mt-5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
             <Info class="h-3.5 w-3.5" />
-            PDF, DOC, atau DOCX &middot; maksimal 10 MB &middot; teks harus dapat diekstrak
+            PDF, DOC, atau DOCX &middot; Gratis 3×/bulan (maks. 50 MB) &middot;
+            <RouterLink to="/langganan" class="font-semibold text-brand-700 hover:underline">
+              Premium unlimited hingga 100 MB
+            </RouterLink>
           </p>
         </div>
 

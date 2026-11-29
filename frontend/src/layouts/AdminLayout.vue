@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Clock3,
+  CreditCard,
   ExternalLink,
   FolderOpen,
   LayoutDashboard,
@@ -28,6 +29,7 @@ const navItems = [
   { name: 'admin-users', label: 'Data Pengguna', to: '/admin/pengguna', icon: Users },
   { name: 'admin-documents', label: 'Dokumen', to: '/admin/dokumen', icon: FolderOpen },
   { name: 'admin-history', label: 'Riwayat Pemeriksaan', to: '/admin/riwayat', icon: Clock3 },
+  { name: 'admin-payments', label: 'Pembayaran', to: '/admin/pembayaran', icon: CreditCard },
   { name: 'admin-ai', label: 'Pengaturan AI', to: '/admin/ai', icon: SlidersHorizontal },
 ];
 

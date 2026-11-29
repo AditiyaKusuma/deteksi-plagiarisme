@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const crypto = require('node:crypto');
 
 const { createApp } = require('../backend/app');
 
@@ -555,5 +556,395 @@ describe('Rate Limiting pada Endpoint Autentikasi', () => {
     });
     assert.equal(blocked.status, 429);
     assert.ok(blocked.headers.get('retry-after'));
+  });
+});
+
+describe('Langganan & Pembayaran Premium (Kuota, Transfer Manual, Midtrans Webhook & Sync)', () => {
+  let tmpDir;
+  let server;
+  let baseUrl;
+  let cleanup;
+  let mockMidtransServer;
+  let mockMidtransUrl;
+
+  let mhsToken;
+  let mhs2Token;
+  let adminToken;
+  let mhsId;
+
+  const MIDTRANS_SERVER_KEY = 'SB-Mid-server-TESTKEY123456';
+  const MIDTRANS_CLIENT_KEY = 'SB-Mid-client-TESTKEY123456';
+
+  // PNG 1x1 pixel valid untuk uji unggah bukti transfer
+  const VALID_PNG = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+    'hex',
+  );
+
+  function signMidtrans({ order_id, status_code, gross_amount }) {
+    return crypto
+      .createHash('sha512')
+      .update(`${order_id}${status_code}${gross_amount}${MIDTRANS_SERVER_KEY}`)
+      .digest('hex');
+  }
+
+  before(async () => {
+    // Mock server lokal pengganti Midtrans Snap & Status API (100% offline untuk CI)
+    mockMidtransServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method === 'POST' && req.url === '/snap/v1/transactions') {
+          const parsed = JSON.parse(body || '{}');
+          const orderId = parsed.transaction_details?.order_id || 'INV-MOCK';
+          res.end(JSON.stringify({
+            token: `snap-tok-${orderId}`,
+            redirect_url: `https://app.sandbox.midtrans.com/snap/v4/redirection/snap-tok-${orderId}`,
+          }));
+          return;
+        }
+        const statusMatch = req.url.match(/^\/v2\/([^/]+)\/status$/);
+        if (req.method === 'GET' && statusMatch) {
+          const orderId = decodeURIComponent(statusMatch[1]);
+          res.end(JSON.stringify({
+            status_code: '200',
+            order_id: orderId,
+            gross_amount: '100000.00',
+            transaction_status: 'settlement',
+            payment_type: 'qris',
+            transaction_id: `tx-mid-${orderId}`,
+          }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ status_code: '404', status_message: 'Not found' }));
+      });
+    });
+    await new Promise((resolve) => mockMidtransServer.listen(0, '127.0.0.1', resolve));
+    mockMidtransUrl = `http://127.0.0.1:${mockMidtransServer.address().port}`;
+
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-pay-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      LLM_FALLBACK_SIMULASI: 'true',
+      AUTH_SECRET: 'payment-test-secret',
+      RATE_LIMIT_DISABLED: 'true',
+      FREE_QUOTA_PER_MONTH: '3',
+      FREE_MAX_FILE_MB: '50',
+      PREMIUM_MAX_FILE_MB: '100',
+      MIDTRANS_IS_PRODUCTION: 'false',
+      MIDTRANS_SERVER_KEY,
+      MIDTRANS_CLIENT_KEY,
+      MIDTRANS_SNAP_URL: mockMidtransUrl,
+      MIDTRANS_API_URL: mockMidtransUrl,
+    });
+    cleanup = instance.cleanup;
+    const started = await startServer(instance.app);
+    server = started.server;
+    baseUrl = started.baseUrl;
+
+    // Daftar & masuk akun uji
+    await fetchJson(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nama: 'Mahasiswa Bayar 1',
+        email: 'bayar1@example.com',
+        password: 'password123',
+        nim: '11242001',
+      }),
+    });
+    await fetchJson(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nama: 'Mahasiswa Bayar 2',
+        email: 'bayar2@example.com',
+        password: 'password123',
+        nim: '11242002',
+      }),
+    });
+
+    const login1 = await fetchJson(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'bayar1@example.com', password: 'password123' }),
+    });
+    mhsToken = login1.json.token;
+    mhsId = login1.json.user.id;
+
+    const login2 = await fetchJson(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'bayar2@example.com', password: 'password123' }),
+    });
+    mhs2Token = login2.json.token;
+
+    const loginAdmin = await fetchJson(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@example.com', password: 'admin123', peran: 'Administrator' }),
+    });
+    adminToken = loginAdmin.json.token;
+  });
+
+  after(async () => {
+    if (server) await stopServer(server);
+    if (mockMidtransServer) await stopServer(mockMidtransServer);
+    if (cleanup) cleanup();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('GET /api/plans mengembalikan 3 paket sesuai ketentuan (Gratis 50 MB, Premium 100 MB)', async () => {
+    const res = await fetchJson(`${baseUrl}/api/plans`);
+    assert.equal(res.status, 200);
+    assert.equal(res.json.plans.length, 3);
+    const free = res.json.plans.find((p) => p.kode === 'free');
+    const monthly = res.json.plans.find((p) => p.kode === 'premium_bulanan');
+    const semester = res.json.plans.find((p) => p.kode === 'premium_semester');
+
+    assert.equal(free.kuota_bulanan, 3);
+    assert.equal(free.maks_ukuran_mb, 50);
+    assert.equal(monthly.harga, 25000);
+    assert.equal(monthly.durasi_hari, 30);
+    assert.equal(monthly.maks_ukuran_mb, 100);
+    assert.equal(semester.harga, 100000);
+    assert.equal(semester.durasi_hari, 180);
+    assert.equal(semester.maks_ukuran_mb, 100);
+    assert.equal(res.json.payment_config.midtrans_aktif, true);
+    assert.equal(res.json.payment_config.manual_aktif, true);
+  });
+
+  it('Batas kuota akun Gratis 3x/bulan (tidak bisa diakali dengan menghapus riwayat)', async () => {
+    const pdfBuf = buatPdfMinimal(
+      'Proposal Tugas Akhir Pengujian Kuota Bulanan Deteksi Plagiarisme Berbasis Kecerdasan Buatan Tahun 2026.',
+    );
+
+    const hasilIds = [];
+    for (let i = 1; i <= 3; i += 1) {
+      const form = new FormData();
+      form.append('judul', `Dokumen Uji Kuota Ke-${i}`);
+      form.append('jenis_dokumen', 'proposal');
+      form.append('file', new Blob([pdfBuf], { type: 'application/pdf' }), `uji-${i}.pdf`);
+      const up = await fetchJson(`${baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${mhsToken}` },
+        body: form,
+      });
+      assert.equal(up.status, 201);
+      hasilIds.push(up.json.id);
+    }
+
+    // Hapus salah satu riwayat -> kuota bulan ini tetap terpakai 3/3
+    const del = await fetchJson(`${baseUrl}/api/results/${hasilIds[0]}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${mhsToken}` },
+    });
+    assert.equal(del.status, 200);
+
+    // Pemeriksaan ke-4 harus ditolak dengan HTTP 402 QUOTA_EXCEEDED
+    const form4 = new FormData();
+    form4.append('judul', 'Dokumen Uji Kuota Ke-4 Harus Ditolak');
+    form4.append('jenis_dokumen', 'proposal');
+    form4.append('file', new Blob([pdfBuf], { type: 'application/pdf' }), 'uji-4.pdf');
+    const blocked = await fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mhsToken}` },
+      body: form4,
+    });
+    assert.equal(blocked.status, 402);
+    assert.equal(blocked.json.detail.code, 'QUOTA_EXCEEDED');
+  });
+
+  it('Alur Transfer Manual: checkout -> tolak bukti palsu -> unggah bukti PNG -> verifikasi Admin -> Premium aktif', async () => {
+    const co = await fetchJson(`${baseUrl}/api/payments/checkout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${mhsToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ paket_kode: 'premium_bulanan', metode: 'manual' }),
+    });
+    assert.equal(co.status, 201);
+    const txId = co.json.transaction.id;
+    assert.equal(co.json.transaction.nominal, 25000);
+    assert.equal(co.json.transaction.status, 'pending');
+
+    // Bukti palsu (magic bytes tidak cocok) -> 400
+    const badForm = new FormData();
+    badForm.append('file', new Blob([Buffer.from('bukan gambar png')], { type: 'image/png' }), 'palsu.png');
+    const badProof = await fetchJson(`${baseUrl}/api/payments/${txId}/proof`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mhsToken}` },
+      body: badForm,
+    });
+    assert.equal(badProof.status, 400);
+
+    // Bukti PNG valid -> waiting_verification
+    const okForm = new FormData();
+    okForm.append('file', new Blob([VALID_PNG], { type: 'image/png' }), 'bukti-bca.png');
+    okForm.append('catatan', 'Transfer BCA Rp25.000');
+    const okProof = await fetchJson(`${baseUrl}/api/payments/${txId}/proof`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mhsToken}` },
+      body: okForm,
+    });
+    assert.equal(okProof.status, 200);
+    assert.equal(okProof.json.transaction.status, 'waiting_verification');
+
+    // Proteksi IDOR bukti pembayaran: user lain ditolak (403), Admin diizinkan (200)
+    const otherProof = await fetch(`${baseUrl}/api/payments/${txId}/proof`, {
+      headers: { Authorization: `Bearer ${mhs2Token}` },
+    });
+    assert.equal(otherProof.status, 403);
+
+    const adminProof = await fetch(`${baseUrl}/api/payments/${txId}/proof`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminProof.status, 200);
+
+    // Admin menyetujui transaksi -> akun langsung jadi Premium
+    const verify = await fetchJson(`${baseUrl}/api/admin/payments/${txId}/verify`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ aksi: 'approve', catatan: 'Mutasi BCA cocok' }),
+    });
+    assert.equal(verify.status, 200);
+    assert.equal(verify.json.transaction.status, 'paid');
+    assert.equal(verify.json.user.is_premium, true);
+
+    // Status langganan kini unlimited & batas 100 MB
+    const sub = await fetchJson(`${baseUrl}/api/subscription/me`, {
+      headers: { Authorization: `Bearer ${mhsToken}` },
+    });
+    assert.equal(sub.status, 200);
+    assert.equal(sub.json.subscription.is_premium, true);
+    assert.equal(sub.json.subscription.unlimited, true);
+    assert.equal(sub.json.subscription.maks_ukuran_mb, 100);
+
+    // Pemeriksaan ke-4 sekarang BERHASIL (201)
+    const pdfBuf = buatPdfMinimal(
+      'Proposal Tugas Akhir Setelah Upgrade Ke Akun Premium Deteksi Plagiarisme Berbasis AI Tahun 2026.',
+    );
+    const form4 = new FormData();
+    form4.append('judul', 'Dokumen Uji Setelah Upgrade Premium');
+    form4.append('jenis_dokumen', 'proposal');
+    form4.append('file', new Blob([pdfBuf], { type: 'application/pdf' }), 'uji-premium.pdf');
+    const up4 = await fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mhsToken}` },
+      body: form4,
+    });
+    assert.equal(up4.status, 201);
+  });
+
+  it('Alur Midtrans: checkout Snap -> webhook signature salah ditolak -> webhook valid idempotent & sync', async () => {
+    const co = await fetchJson(`${baseUrl}/api/payments/checkout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${mhs2Token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ paket_kode: 'premium_bulanan', metode: 'midtrans' }),
+    });
+    assert.equal(co.status, 201);
+    const tx = co.json.transaction;
+    assert.ok(tx.snap_token.startsWith('snap-tok-'));
+    assert.ok(tx.payment_url);
+
+    // Signature salah harus ditolak (401)
+    const badWh = await fetchJson(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        order_id: tx.id,
+        status_code: '200',
+        gross_amount: '25000.00',
+        transaction_status: 'settlement',
+        signature_key: 'signature-palsu',
+      }),
+    });
+    assert.equal(badWh.status, 401);
+
+    // Webhook valid -> status jadi paid & akun Mahasiswa 2 aktif Premium
+    const payload = {
+      order_id: tx.id,
+      status_code: '200',
+      gross_amount: '25000.00',
+      transaction_status: 'settlement',
+      payment_type: 'qris',
+      transaction_id: 'midtrans-tx-001',
+    };
+    payload.signature_key = signMidtrans(payload);
+
+    const okWh = await fetchJson(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(okWh.status, 200);
+    assert.equal(okWh.json.transaction_status, 'paid');
+
+    const sub1 = await fetchJson(`${baseUrl}/api/subscription/me`, {
+      headers: { Authorization: `Bearer ${mhs2Token}` },
+    });
+    assert.equal(sub1.json.subscription.is_premium, true);
+    const expiry1 = sub1.json.subscription.premium_berakhir;
+
+    // Webhook duplikat harus idempotent (tidak menggandakan masa aktif)
+    const dupWh = await fetchJson(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(dupWh.status, 200);
+
+    const sub2 = await fetchJson(`${baseUrl}/api/subscription/me`, {
+      headers: { Authorization: `Bearer ${mhs2Token}` },
+    });
+    assert.equal(sub2.json.subscription.premium_berakhir, expiry1);
+
+    // Uji sync status langsung ke Midtrans API untuk paket semester (Rp100.000)
+    const coSem = await fetchJson(`${baseUrl}/api/payments/checkout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${mhs2Token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ paket_kode: 'premium_semester', metode: 'midtrans' }),
+    });
+    assert.equal(coSem.status, 201);
+
+    const synced = await fetchJson(`${baseUrl}/api/payments/${coSem.json.transaction.id}/sync`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mhs2Token}` },
+    });
+    assert.equal(synced.status, 200);
+    assert.equal(synced.json.transaction.status, 'paid');
+
+    // Ringkasan admin /api/admin/payments menghitung total pendapatan akurat (25k + 25k + 100k = 150k)
+    const adminPay = await fetchJson(`${baseUrl}/api/admin/payments`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminPay.status, 200);
+    assert.equal(adminPay.json.ringkasan.lunas, 3);
+    assert.equal(adminPay.json.ringkasan.total_pendapatan, 150000);
+    assert.equal(adminPay.json.ringkasan.pengguna_premium, 2);
+
+    // Admin dapat menurunkan langganan pengguna secara manual ke Gratis
+    const downgrade = await fetchJson(`${baseUrl}/api/admin/users/${mhsId}/subscription`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ paket: 'Gratis' }),
+    });
+    assert.equal(downgrade.status, 200);
+    assert.equal(downgrade.json.user.is_premium, false);
   });
 });

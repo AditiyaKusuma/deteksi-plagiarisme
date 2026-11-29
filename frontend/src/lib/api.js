@@ -64,6 +64,9 @@ export function saveLogin(payload) {
     nim: user.nim || apiSession.nim || '',
     email: user.email || apiSession.email || '',
     peran: user.peran || apiSession.peran || 'Mahasiswa',
+    paket: user.paket || 'Gratis',
+    is_premium: Boolean(user.is_premium),
+    premium_berakhir: user.premium_berakhir || null,
     masuk: apiSession.masuk || new Date().toISOString(),
     kedaluwarsa: data.kedaluwarsa || null,
     id: user.id || null,
@@ -252,6 +255,9 @@ export function updateSessionUser(user) {
     nim: user.nim !== undefined ? String(user.nim || '') : current.nim || '',
     email: user.email || current.email || '',
     peran: user.peran || current.peran || 'Mahasiswa',
+    paket: user.paket !== undefined ? user.paket : (current.paket || 'Gratis'),
+    is_premium: user.is_premium !== undefined ? Boolean(user.is_premium) : Boolean(current.is_premium),
+    premium_berakhir: user.premium_berakhir !== undefined ? user.premium_berakhir : (current.premium_berakhir || null),
     id: user.id || current.id || null,
   };
   if (next.peran === 'Administrator') writeJson(ADMIN_SESSION_KEY, next);
@@ -317,4 +323,88 @@ export async function downloadResultFile(id, fallbackFilename = 'dokumen') {
   link.click();
   link.remove();
   window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+}
+
+/* ---- Langganan & Pembayaran Premium ---- */
+
+export function fetchPlans() {
+  return request('/api/plans', { auth: false });
+}
+
+export function fetchSubscription() {
+  return request('/api/subscription/me');
+}
+
+export function createCheckout(payload) {
+  return request('/api/payments/checkout', { method: 'POST', body: payload, timeout: 25000 });
+}
+
+export function fetchPaymentHistory() {
+  return request('/api/payments/history');
+}
+
+export function uploadPaymentProof(id, formData) {
+  return request(`/api/payments/${encodeURIComponent(id)}/proof`, {
+    method: 'POST',
+    body: formData,
+    timeout: 60000,
+  });
+}
+
+export function syncPaymentStatus(id) {
+  return request(`/api/payments/${encodeURIComponent(id)}/sync`, {
+    method: 'POST',
+    timeout: 25000,
+  });
+}
+
+export function cancelPayment(id) {
+  return request(`/api/payments/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export async function fetchProofBlob(id) {
+  const token = getToken();
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(buildUrl(`/api/payments/${encodeURIComponent(id)}/proof`), {
+    method: 'GET',
+    headers,
+    credentials: API_BASE ? 'include' : 'same-origin',
+  });
+
+  if (!response.ok) {
+    let message = `Gagal memuat bukti pembayaran (HTTP ${response.status}).`;
+    try {
+      const data = await response.json();
+      if (data?.message) message = data.message;
+    } catch {
+      /* bukan JSON */
+    }
+    throw makeError(message, { status: response.status });
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  const blob = await response.blob();
+  return { blob, contentType, url: window.URL.createObjectURL(blob) };
+}
+
+export function fetchAdminPayments(query) {
+  return request('/api/admin/payments', { query });
+}
+
+export function verifyAdminPayment(id, payload) {
+  return request(`/api/admin/payments/${encodeURIComponent(id)}/verify`, {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function updateAdminUserSubscription(id, payload) {
+  return request(`/api/admin/users/${encodeURIComponent(id)}/subscription`, {
+    method: 'PATCH',
+    body: payload,
+  });
 }

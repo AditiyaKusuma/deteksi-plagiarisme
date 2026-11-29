@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   ChevronDown,
   CloudUpload,
+  Crown,
   History,
   House,
   LayoutDashboard,
@@ -15,7 +16,7 @@ import {
   X,
 } from 'lucide-vue-next';
 import BrandLogo from '@/components/BrandLogo.vue';
-import { auth, isAdmin, isAuthenticated, logout } from '@/stores/auth';
+import { auth, isAdmin, isAuthenticated, isPremium, logout } from '@/stores/auth';
 import { initials } from '@/lib/format';
 import { btn } from '@/lib/ui';
 
@@ -37,6 +38,7 @@ const navItems = [
   { name: 'home', label: 'Beranda', to: '/', icon: House },
   { name: 'upload', label: 'Unggah Dokumen', to: '/upload', icon: CloudUpload },
   { name: 'history', label: 'Riwayat', to: '/riwayat', icon: History },
+  { name: 'pricing', label: 'Premium', to: '/langganan', icon: Crown },
 ];
 
 function isActive(item) {
@@ -137,9 +139,18 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick));
                 <div class="border-b border-slate-100 px-3 py-2">
                   <p class="truncate text-sm font-semibold text-slate-900">{{ nama }}</p>
                   <p class="truncate text-xs text-slate-500">{{ email }}</p>
-                  <p class="mt-1 inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
-                    {{ auth.session?.peran || 'Mahasiswa' }}
-                  </p>
+                  <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                    <span class="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                      {{ auth.session?.peran || 'Mahasiswa' }}
+                    </span>
+                    <span
+                      class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+                      :class="isPremium ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-500'"
+                    >
+                      <Crown v-if="isPremium" class="h-3 w-3" />
+                      {{ isPremium ? 'Premium' : 'Gratis' }}
+                    </span>
+                  </div>
                 </div>
 
                 <RouterLink to="/upload" :class="menuItemClass" role="menuitem">
@@ -149,6 +160,10 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick));
                 <RouterLink to="/riwayat" :class="menuItemClass" role="menuitem">
                   <History class="h-4 w-4" />
                   Riwayat Saya
+                </RouterLink>
+                <RouterLink to="/langganan" :class="menuItemClass" role="menuitem">
+                  <Crown class="h-4 w-4 text-amber-500" />
+                  {{ isPremium ? 'Status Premium' : 'Upgrade Premium' }}
                 </RouterLink>
                 <RouterLink to="/profil" :class="menuItemClass" role="menuitem">
                   <UserRound class="h-4 w-4" />

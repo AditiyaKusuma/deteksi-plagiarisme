@@ -28,6 +28,9 @@ function clearSessionCookie(req, res) {
 }
 
 function publikPengguna(user) {
+  const akhir = user.premium_berakhir ? new Date(user.premium_berakhir) : null;
+  const isPremium = user.paket === 'Premium'
+    && Boolean(akhir && !Number.isNaN(akhir.getTime()) && akhir.getTime() > Date.now());
   return {
     id: user.id,
     nama: user.nama,
@@ -35,6 +38,9 @@ function publikPengguna(user) {
     email: user.email,
     peran: user.peran,
     status: user.status,
+    paket: isPremium ? 'Premium' : 'Gratis',
+    is_premium: isPremium,
+    premium_berakhir: isPremium ? user.premium_berakhir : null,
     dibuat: user.dibuat || null,
     terakhir_masuk: user.terakhir_masuk || null,
   };

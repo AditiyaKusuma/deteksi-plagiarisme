@@ -8,15 +8,17 @@ const { buatIdPengguna, ambilField } = require('../utils/helpers');
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS pengguna (
-  id              TEXT PRIMARY KEY,
-  nama            TEXT NOT NULL,
-  nim             TEXT,
-  email           TEXT NOT NULL UNIQUE,
-  password_hash   TEXT NOT NULL,
-  peran           TEXT NOT NULL,
-  status          TEXT NOT NULL,
-  dibuat          TEXT,
-  terakhir_masuk  TEXT
+  id                TEXT PRIMARY KEY,
+  nama              TEXT NOT NULL,
+  nim               TEXT,
+  email             TEXT NOT NULL UNIQUE,
+  password_hash     TEXT NOT NULL,
+  peran             TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  paket             TEXT NOT NULL DEFAULT 'Gratis',
+  premium_berakhir  TEXT,
+  dibuat            TEXT,
+  terakhir_masuk    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS dokumen (
@@ -105,10 +107,63 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
   exp         INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS paket_langganan (
+  kode            TEXT PRIMARY KEY,
+  nama            TEXT NOT NULL,
+  deskripsi       TEXT,
+  harga           INTEGER NOT NULL,
+  durasi_hari     INTEGER NOT NULL,
+  kuota_bulanan   INTEGER,
+  maks_ukuran_mb  INTEGER NOT NULL,
+  fitur_json      TEXT,
+  unggulan        INTEGER NOT NULL DEFAULT 0,
+  urutan          INTEGER NOT NULL DEFAULT 0,
+  aktif           INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS transaksi_pembayaran (
+  id                 TEXT PRIMARY KEY,
+  user_id            TEXT NOT NULL REFERENCES pengguna(id) ON DELETE CASCADE,
+  paket_kode         TEXT NOT NULL REFERENCES paket_langganan(kode),
+  paket_nama         TEXT NOT NULL,
+  nominal            INTEGER NOT NULL,
+  durasi_hari        INTEGER NOT NULL,
+  metode             TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  snap_token         TEXT,
+  payment_url        TEXT,
+  midtrans_status    TEXT,
+  midtrans_type      TEXT,
+  external_id        TEXT,
+  bukti_nama_asli    TEXT,
+  bukti_tersimpan    TEXT,
+  bukti_mime         TEXT,
+  bukti_ukuran_byte  INTEGER,
+  catatan_pengguna   TEXT,
+  catatan_admin      TEXT,
+  diverifikasi_oleh  TEXT,
+  dibayar_pada       TEXT,
+  kadaluarsa_pada    TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS penggunaan_kuota (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id        TEXT NOT NULL,
+  dokumen_id     TEXT,
+  periode_bulan  TEXT NOT NULL,
+  created_at     TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_dokumen_user_id ON dokumen(user_id);
 CREATE INDEX IF NOT EXISTS idx_dokumen_created_at ON dokumen(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dokumen_nim ON dokumen(nim);
 CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(exp);
+CREATE INDEX IF NOT EXISTS idx_transaksi_user_id ON transaksi_pembayaran(user_id);
+CREATE INDEX IF NOT EXISTS idx_transaksi_status ON transaksi_pembayaran(status);
+CREATE INDEX IF NOT EXISTS idx_transaksi_created_at ON transaksi_pembayaran(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_penggunaan_kuota_user_periode ON penggunaan_kuota(user_id, periode_bulan);
 `;
 
 function bacaJsonAman(jalur, bawaan) {
@@ -142,8 +197,67 @@ function toPlainUser(row) {
     password_hash: row.password_hash,
     peran: row.peran,
     status: row.status,
+    paket: row.paket || 'Gratis',
+    premium_berakhir: row.premium_berakhir || null,
     dibuat: row.dibuat || null,
     terakhir_masuk: row.terakhir_masuk || null,
+  };
+}
+
+function toPlainPlan(row) {
+  if (!row) return null;
+  const fitur = parseJsonOrNull(row.fitur_json);
+  return {
+    kode: row.kode,
+    nama: row.nama,
+    deskripsi: row.deskripsi || '',
+    harga: Number(row.harga) || 0,
+    durasi_hari: Number(row.durasi_hari) || 0,
+    kuota_bulanan: row.kuota_bulanan === null || row.kuota_bulanan === undefined
+      ? null
+      : Number(row.kuota_bulanan),
+    maks_ukuran_mb: Number(row.maks_ukuran_mb) || 50,
+    fitur: Array.isArray(fitur) ? fitur : [],
+    unggulan: Boolean(row.unggulan),
+    urutan: Number(row.urutan) || 0,
+    aktif: row.aktif !== 0,
+  };
+}
+
+function toPlainTransaction(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    user_nama: row.user_nama || null,
+    user_email: row.user_email || null,
+    user_nim: row.user_nim || null,
+    paket_kode: row.paket_kode,
+    paket_nama: row.paket_nama,
+    nominal: Number(row.nominal) || 0,
+    durasi_hari: Number(row.durasi_hari) || 0,
+    metode: row.metode,
+    status: row.status,
+    snap_token: row.snap_token || null,
+    payment_url: row.payment_url || null,
+    midtrans_status: row.midtrans_status || null,
+    midtrans_type: row.midtrans_type || null,
+    external_id: row.external_id || null,
+    bukti: row.bukti_tersimpan
+      ? {
+          nama_asli: row.bukti_nama_asli || null,
+          nama_tersimpan: row.bukti_tersimpan,
+          mime_type: row.bukti_mime || null,
+          ukuran_byte: typeof row.bukti_ukuran_byte === 'number' ? row.bukti_ukuran_byte : null,
+        }
+      : null,
+    catatan_pengguna: row.catatan_pengguna || null,
+    catatan_admin: row.catatan_admin || null,
+    diverifikasi_oleh: row.diverifikasi_oleh || null,
+    dibayar_pada: row.dibayar_pada || null,
+    kadaluarsa_pada: row.kadaluarsa_pada || null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
   };
 }
 
@@ -172,11 +286,21 @@ function toPlainAiConfig(row) {
 function createDatabase(config) {
   fs.mkdirSync(config.DATA_DIR, { recursive: true });
   fs.mkdirSync(config.UPLOAD_DIR, { recursive: true });
+  fs.mkdirSync(config.PROOF_DIR, { recursive: true });
 
   const db = new DatabaseSync(config.SQLITE_FILE);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA_SQL);
+
+  // Migrasi kolom baru pada tabel pengguna untuk database yang sudah ada sebelumnya
+  const userCols = new Set(db.prepare('PRAGMA table_info(pengguna)').all().map((c) => c.name));
+  if (!userCols.has('paket')) {
+    db.exec("ALTER TABLE pengguna ADD COLUMN paket TEXT NOT NULL DEFAULT 'Gratis'");
+  }
+  if (!userCols.has('premium_berakhir')) {
+    db.exec('ALTER TABLE pengguna ADD COLUMN premium_berakhir TEXT');
+  }
 
   function withTransaction(fn) {
     db.exec('BEGIN');
@@ -208,6 +332,87 @@ function createDatabase(config) {
   const stmtUpdateUserPassword = db.prepare('UPDATE pengguna SET password_hash = ? WHERE id = ?');
   const stmtUpdateUserStatus = db.prepare('UPDATE pengguna SET status = ? WHERE id = ?');
   const stmtUpdateUserRole = db.prepare('UPDATE pengguna SET peran = ? WHERE id = ?');
+  const stmtUpdateUserSubscription = db.prepare(
+    'UPDATE pengguna SET paket = ?, premium_berakhir = ? WHERE id = ?',
+  );
+
+  const stmtUpsertPlan = db.prepare(`
+    INSERT INTO paket_langganan (
+      kode, nama, deskripsi, harga, durasi_hari, kuota_bulanan, maks_ukuran_mb,
+      fitur_json, unggulan, urutan, aktif
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(kode) DO UPDATE SET
+      nama = excluded.nama,
+      deskripsi = excluded.deskripsi,
+      harga = excluded.harga,
+      durasi_hari = excluded.durasi_hari,
+      kuota_bulanan = excluded.kuota_bulanan,
+      maks_ukuran_mb = excluded.maks_ukuran_mb,
+      fitur_json = excluded.fitur_json,
+      unggulan = excluded.unggulan,
+      urutan = excluded.urutan,
+      aktif = excluded.aktif
+  `);
+  const stmtListPlans = db.prepare('SELECT * FROM paket_langganan WHERE aktif = 1 ORDER BY urutan ASC');
+  const stmtFindPlanByKode = db.prepare('SELECT * FROM paket_langganan WHERE kode = ?');
+
+  const stmtInsertTx = db.prepare(`
+    INSERT INTO transaksi_pembayaran (
+      id, user_id, paket_kode, paket_nama, nominal, durasi_hari, metode, status,
+      snap_token, payment_url, midtrans_status, midtrans_type, external_id,
+      bukti_nama_asli, bukti_tersimpan, bukti_mime, bukti_ukuran_byte,
+      catatan_pengguna, catatan_admin, diverifikasi_oleh,
+      dibayar_pada, kadaluarsa_pada, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtFindTxById = db.prepare(`
+    SELECT t.*, u.nama AS user_nama, u.email AS user_email, u.nim AS user_nim
+    FROM transaksi_pembayaran t
+    LEFT JOIN pengguna u ON u.id = t.user_id
+    WHERE LOWER(t.id) = LOWER(?)
+  `);
+  const stmtListTxByUser = db.prepare(`
+    SELECT t.*, u.nama AS user_nama, u.email AS user_email, u.nim AS user_nim
+    FROM transaksi_pembayaran t
+    LEFT JOIN pengguna u ON u.id = t.user_id
+    WHERE t.user_id = ?
+    ORDER BY t.created_at DESC
+  `);
+  const stmtListTxAll = db.prepare(`
+    SELECT t.*, u.nama AS user_nama, u.email AS user_email, u.nim AS user_nim
+    FROM transaksi_pembayaran t
+    LEFT JOIN pengguna u ON u.id = t.user_id
+    ORDER BY t.created_at DESC
+  `);
+  const stmtUpdateTxSnap = db.prepare(`
+    UPDATE transaksi_pembayaran
+    SET snap_token = ?, payment_url = ?, updated_at = ?
+    WHERE id = ?
+  `);
+  const stmtUpdateTxProof = db.prepare(`
+    UPDATE transaksi_pembayaran
+    SET status = ?, bukti_nama_asli = ?, bukti_tersimpan = ?, bukti_mime = ?,
+        bukti_ukuran_byte = ?, catatan_pengguna = ?, catatan_admin = NULL, updated_at = ?
+    WHERE id = ?
+  `);
+  const stmtUpdateTxStatus = db.prepare(`
+    UPDATE transaksi_pembayaran
+    SET status = ?, midtrans_status = COALESCE(?, midtrans_status),
+        midtrans_type = COALESCE(?, midtrans_type), external_id = COALESCE(?, external_id),
+        catatan_admin = COALESCE(?, catatan_admin), diverifikasi_oleh = COALESCE(?, diverifikasi_oleh),
+        dibayar_pada = COALESCE(?, dibayar_pada), updated_at = ?
+    WHERE id = ?
+  `);
+
+  const stmtInsertQuotaUsage = db.prepare(`
+    INSERT INTO penggunaan_kuota (user_id, dokumen_id, periode_bulan, created_at)
+    VALUES (?, ?, ?, ?)
+  `);
+  const stmtCountQuotaUsage = db.prepare(`
+    SELECT COUNT(*) AS total
+    FROM penggunaan_kuota
+    WHERE user_id = ? AND periode_bulan = ?
+  `);
 
   const stmtRevokeToken = db.prepare('INSERT OR REPLACE INTO revoked_tokens (token_hash, exp) VALUES (?, ?)');
   const stmtIsTokenRevoked = db.prepare('SELECT 1 AS ada FROM revoked_tokens WHERE token_hash = ? AND exp >= ?');
@@ -505,6 +710,86 @@ function createDatabase(config) {
         saveAiConfig(legacyCfg);
       }
     }
+
+    // 4. Seed & sinkron paket langganan bawaan
+    const freeQuota = config.FREE_QUOTA_PER_MONTH;
+    const freeMaxMb = config.FREE_MAX_FILE_MB;
+    const premMaxMb = config.PREMIUM_MAX_FILE_MB;
+    const defaultPlans = [
+      {
+        kode: 'free',
+        nama: 'Gratis',
+        deskripsi: 'Cocok untuk mencoba pemeriksaan awal proposal dan laporan tugas akhir.',
+        harga: 0,
+        durasi_hari: 0,
+        kuota_bulanan: freeQuota,
+        maks_ukuran_mb: freeMaxMb,
+        fitur: [
+          `${freeQuota}× pemeriksaan dokumen per bulan`,
+          `Ukuran berkas maksimal ${freeMaxMb} MB`,
+          'Detail analisis, bagian terindikasi & struktur dokumen lengkap',
+          'Riwayat pemeriksaan tersimpan',
+        ],
+        unggulan: 0,
+        urutan: 1,
+        aktif: 1,
+      },
+      {
+        kode: 'premium_bulanan',
+        nama: 'Premium Bulanan',
+        deskripsi: 'Pemeriksaan tanpa batas untuk pengerjaan intensif selama 30 hari.',
+        harga: 25000,
+        durasi_hari: 30,
+        kuota_bulanan: null,
+        maks_ukuran_mb: premMaxMb,
+        fitur: [
+          'Pemeriksaan dokumen tanpa batas (unlimited)',
+          `Ukuran berkas maksimal ${premMaxMb} MB`,
+          'Detail analisis, bagian terindikasi & struktur dokumen lengkap',
+          'Riwayat pemeriksaan & unduh berkas asli',
+          'Masa aktif 30 hari sejak pembayaran terkonfirmasi',
+        ],
+        unggulan: 1,
+        urutan: 2,
+        aktif: 1,
+      },
+      {
+        kode: 'premium_semester',
+        nama: 'Premium Semester',
+        deskripsi: 'Hemat 33% untuk 1 semester penuh dari penyusunan proposal hingga sidang.',
+        harga: 100000,
+        durasi_hari: 180,
+        kuota_bulanan: null,
+        maks_ukuran_mb: premMaxMb,
+        fitur: [
+          'Semua keunggulan paket Premium Bulanan',
+          'Hemat Rp50.000 dibanding perpanjangan bulanan',
+          `Ukuran berkas maksimal ${premMaxMb} MB`,
+          'Pemeriksaan tanpa batas selama 180 hari (1 semester)',
+          'Prioritas verifikasi & dukungan penuh',
+        ],
+        unggulan: 0,
+        urutan: 3,
+        aktif: 1,
+      },
+    ];
+    withTransaction(() => {
+      for (const p of defaultPlans) {
+        stmtUpsertPlan.run(
+          p.kode,
+          p.nama,
+          p.deskripsi,
+          p.harga,
+          p.durasi_hari,
+          p.kuota_bulanan,
+          p.maks_ukuran_mb,
+          JSON.stringify(p.fitur),
+          p.unggulan,
+          p.urutan,
+          p.aktif,
+        );
+      }
+    });
   }
 
   /* ---- Public Repository API ---- */
@@ -564,6 +849,126 @@ function createDatabase(config) {
   function updateUserRole(id, peran) {
     stmtUpdateUserRole.run(peran, id);
     return findUserById(id);
+  }
+
+  function updateUserSubscription(id, { paket, premium_berakhir }) {
+    stmtUpdateUserSubscription.run(paket || config.PAKET_GRATIS, premium_berakhir || null, id);
+    return findUserById(id);
+  }
+
+  function listPlans() {
+    return stmtListPlans.all().map(toPlainPlan);
+  }
+
+  function findPlanByKode(kode) {
+    if (!kode) return null;
+    return toPlainPlan(stmtFindPlanByKode.get(String(kode).trim()));
+  }
+
+  function createTransaction(tx) {
+    stmtInsertTx.run(
+      tx.id,
+      tx.user_id,
+      tx.paket_kode,
+      tx.paket_nama,
+      tx.nominal,
+      tx.durasi_hari,
+      tx.metode,
+      tx.status,
+      tx.snap_token || null,
+      tx.payment_url || null,
+      tx.midtrans_status || null,
+      tx.midtrans_type || null,
+      tx.external_id || null,
+      tx.bukti_nama_asli || null,
+      tx.bukti_tersimpan || null,
+      tx.bukti_mime || null,
+      tx.bukti_ukuran_byte ?? null,
+      tx.catatan_pengguna || null,
+      tx.catatan_admin || null,
+      tx.diverifikasi_oleh || null,
+      tx.dibayar_pada || null,
+      tx.kadaluarsa_pada || null,
+      tx.created_at,
+      tx.updated_at,
+    );
+    return findTransactionById(tx.id);
+  }
+
+  function findTransactionById(id) {
+    const kunci = String(id || '').trim();
+    if (!kunci) return null;
+    return toPlainTransaction(stmtFindTxById.get(kunci));
+  }
+
+  function listTransactionsByUser(userId) {
+    if (!userId) return [];
+    return stmtListTxByUser.all(String(userId)).map(toPlainTransaction);
+  }
+
+  function listAllTransactions() {
+    return stmtListTxAll.all().map(toPlainTransaction);
+  }
+
+  function updateTransactionSnap(id, { snap_token, payment_url, updated_at }) {
+    stmtUpdateTxSnap.run(snap_token || null, payment_url || null, updated_at, id);
+    return findTransactionById(id);
+  }
+
+  function updateTransactionProof(id, {
+    status,
+    bukti_nama_asli,
+    bukti_tersimpan,
+    bukti_mime,
+    bukti_ukuran_byte,
+    catatan_pengguna,
+    updated_at,
+  }) {
+    stmtUpdateTxProof.run(
+      status,
+      bukti_nama_asli || null,
+      bukti_tersimpan || null,
+      bukti_mime || null,
+      bukti_ukuran_byte ?? null,
+      catatan_pengguna || null,
+      updated_at,
+      id,
+    );
+    return findTransactionById(id);
+  }
+
+  function updateTransactionStatus(id, {
+    status,
+    midtrans_status = null,
+    midtrans_type = null,
+    external_id = null,
+    catatan_admin = null,
+    diverifikasi_oleh = null,
+    dibayar_pada = null,
+    updated_at,
+  }) {
+    stmtUpdateTxStatus.run(
+      status,
+      midtrans_status,
+      midtrans_type,
+      external_id,
+      catatan_admin,
+      diverifikasi_oleh,
+      dibayar_pada,
+      updated_at,
+      id,
+    );
+    return findTransactionById(id);
+  }
+
+  function recordQuotaUsage(userId, dokumenId, periodeBulan, isoTime = new Date().toISOString()) {
+    if (!userId) return;
+    stmtInsertQuotaUsage.run(String(userId), dokumenId || null, String(periodeBulan), isoTime);
+  }
+
+  function countQuotaUsage(userId, periodeBulan) {
+    if (!userId) return 0;
+    return Number(stmtCountQuotaUsage.get(String(userId), String(periodeBulan)).total || 0);
   }
 
   function revokeToken(tokenHash, exp) {
@@ -733,6 +1138,19 @@ function createDatabase(config) {
     updateUserPassword,
     updateUserStatus,
     updateUserRole,
+    updateUserSubscription,
+    withTransaction,
+    listPlans,
+    findPlanByKode,
+    createTransaction,
+    findTransactionById,
+    listTransactionsByUser,
+    listAllTransactions,
+    updateTransactionSnap,
+    updateTransactionProof,
+    updateTransactionStatus,
+    recordQuotaUsage,
+    countQuotaUsage,
     revokeToken,
     isTokenRevoked,
     listResults,

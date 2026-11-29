@@ -21,12 +21,17 @@ const PENYEDIA_AI = ['openai', 'gemini', 'anthropic', 'mistral', 'ollama', 'lain
 const ALLOWED_EXT = ['.pdf', '.doc', '.docx'];
 const RE_EMAIL    = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
-const MAX_FILE_SIZE         = 50 * 1024 * 1024;
-const MAKS_UKURAN_MB        = 50;
-const MAKS_UKURAN_BAWAAN_MB = 10;
+const MAX_FILE_SIZE         = 100 * 1024 * 1024;
+const MAKS_UKURAN_MB        = 100;
+const MAKS_UKURAN_BAWAAN_MB = 100;
+const MAX_PROOF_SIZE        = 5 * 1024 * 1024;
+const ALLOWED_PROOF_EXT     = ['.jpg', '.jpeg', '.png', '.webp', '.pdf'];
 const MIN_KATA_TEREKSTRAKSI = 10;
 const TARGET_KATA_BAGIAN    = 4000;
 const MAKS_BAGIAN_ANALISIS  = 5;
+
+const PAKET_GRATIS  = 'Gratis';
+const PAKET_PREMIUM = 'Premium';
 
 const STRUKTUR_DOKUMEN = [
   'Cover / Halaman Judul',
@@ -54,6 +59,7 @@ function loadConfig(overrides = {}) {
   const DIST_DIR = path.join(ROOT_DIR, 'dist');
   const DATA_DIR = env.DATA_DIR ? path.resolve(env.DATA_DIR) : path.join(ROOT_DIR, 'data');
   const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+  const PROOF_DIR = path.join(UPLOAD_DIR, 'proofs');
   const SQLITE_FILE = path.join(DATA_DIR, 'ippl.db');
 
   // Legacy JSON paths (dipakai hanya untuk migrasi satu kali ke SQLite).
@@ -97,6 +103,26 @@ function loadConfig(overrides = {}) {
 
   const TRUST_PROXY = String(env.TRUST_PROXY || 'false').trim().toLowerCase() === 'true';
 
+  // ---- Pembayaran & Langganan Premium ----
+  const FREE_QUOTA_PER_MONTH = Math.max(Number(env.FREE_QUOTA_PER_MONTH) || 3, 1);
+  const FREE_MAX_FILE_MB     = Math.min(Math.max(Number(env.FREE_MAX_FILE_MB) || 50, 1), MAKS_UKURAN_MB);
+  const PREMIUM_MAX_FILE_MB  = Math.min(Math.max(Number(env.PREMIUM_MAX_FILE_MB) || 100, FREE_MAX_FILE_MB), MAKS_UKURAN_MB);
+
+  const MIDTRANS_IS_PRODUCTION = String(env.MIDTRANS_IS_PRODUCTION || 'false').trim().toLowerCase() === 'true';
+  const MIDTRANS_SERVER_KEY    = String(env.MIDTRANS_SERVER_KEY || '').trim();
+  const MIDTRANS_CLIENT_KEY    = String(env.MIDTRANS_CLIENT_KEY || '').trim();
+  const MIDTRANS_SNAP_URL      = String(env.MIDTRANS_SNAP_URL || '').trim().replace(/\/+$/, '')
+    || (MIDTRANS_IS_PRODUCTION ? 'https://app.midtrans.com' : 'https://app.sandbox.midtrans.com');
+  const MIDTRANS_API_URL       = String(env.MIDTRANS_API_URL || '').trim().replace(/\/+$/, '')
+    || (MIDTRANS_IS_PRODUCTION ? 'https://api.midtrans.com' : 'https://api.sandbox.midtrans.com');
+
+  const PAYMENT_MANUAL_ENABLED = String(env.PAYMENT_MANUAL_ENABLED || 'true').trim().toLowerCase() !== 'false';
+  const PAYMENT_BANK_NAME      = String(env.PAYMENT_BANK_NAME || 'Bank BCA').trim();
+  const PAYMENT_BANK_ACCOUNT   = String(env.PAYMENT_BANK_ACCOUNT || '1234567890').trim();
+  const PAYMENT_BANK_HOLDER    = String(env.PAYMENT_BANK_HOLDER || 'Deteksi Plagiarisme TA').trim();
+  const PAYMENT_EWALLET_INFO   = String(env.PAYMENT_EWALLET_INFO || 'QRIS / DANA / GoPay: 0812-3456-7890').trim();
+  const PAYMENT_EXPIRY_HOURS   = Math.min(Math.max(Number(env.PAYMENT_EXPIRY_HOURS) || 24, 1), 168);
+
   function providerAktif() {
     if (LLM_PROVIDER === 'openai' || LLM_PROVIDER === 'gemini') return LLM_PROVIDER;
     const dasar = LLM_BASE_URL.toLowerCase();
@@ -110,6 +136,7 @@ function loadConfig(overrides = {}) {
     DIST_DIR,
     DATA_DIR,
     UPLOAD_DIR,
+    PROOF_DIR,
     SQLITE_FILE,
     LEGACY_DB_FILE,
     LEGACY_USERS_FILE,
@@ -139,6 +166,8 @@ function loadConfig(overrides = {}) {
     MAX_FILE_SIZE,
     MAKS_UKURAN_MB,
     MAKS_UKURAN_BAWAAN_MB,
+    MAX_PROOF_SIZE,
+    ALLOWED_PROOF_EXT,
     MIN_KATA_TEREKSTRAKSI,
     TARGET_KATA_BAGIAN,
     MAKS_BAGIAN_ANALISIS,
@@ -150,6 +179,22 @@ function loadConfig(overrides = {}) {
     PERAN_ADMIN,
     STATUS_AKTIF,
     STATUS_NONAKTIF,
+    PAKET_GRATIS,
+    PAKET_PREMIUM,
+    FREE_QUOTA_PER_MONTH,
+    FREE_MAX_FILE_MB,
+    PREMIUM_MAX_FILE_MB,
+    MIDTRANS_IS_PRODUCTION,
+    MIDTRANS_SERVER_KEY,
+    MIDTRANS_CLIENT_KEY,
+    MIDTRANS_SNAP_URL,
+    MIDTRANS_API_URL,
+    PAYMENT_MANUAL_ENABLED,
+    PAYMENT_BANK_NAME,
+    PAYMENT_BANK_ACCOUNT,
+    PAYMENT_BANK_HOLDER,
+    PAYMENT_EWALLET_INFO,
+    PAYMENT_EXPIRY_HOURS,
     RE_EMAIL,
     providerAktif,
   };
@@ -161,12 +206,16 @@ module.exports = {
   PERAN_ADMIN,
   STATUS_AKTIF,
   STATUS_NONAKTIF,
+  PAKET_GRATIS,
+  PAKET_PREMIUM,
   PENYEDIA_AI,
   ALLOWED_EXT,
+  ALLOWED_PROOF_EXT,
   RE_EMAIL,
   MAX_FILE_SIZE,
   MAKS_UKURAN_MB,
   MAKS_UKURAN_BAWAAN_MB,
+  MAX_PROOF_SIZE,
   MIN_KATA_TEREKSTRAKSI,
   TARGET_KATA_BAGIAN,
   MAKS_BAGIAN_ANALISIS,

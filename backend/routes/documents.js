@@ -21,6 +21,7 @@ function createDocumentsRouter({
   aiConfigService,
   extractorService,
   llmService,
+  paymentService,
 }) {
   const router = express.Router();
   const { wajibLogin } = authMiddleware;
@@ -45,12 +46,34 @@ function createDocumentsRouter({
         throw new AppError(400, 'Berkas kosong atau tidak dapat dibaca.');
       }
 
-      const batasMb = aiConfigService.konfigLlm().maksUkuranMb;
+      const statusLangganan = paymentService.getSubscriptionStatus(req.pengguna);
+      if (statusLangganan.kuota_habis) {
+        throw new AppError(402,
+          `Kuota pemeriksaan gratis bulan ini (${statusLangganan.kuota_bulanan}×/bulan) sudah habis. `
+          + 'Upgrade ke paket Premium untuk pemeriksaan tanpa batas dan ukuran berkas hingga '
+          + `${config.PREMIUM_MAX_FILE_MB} MB.`,
+          {
+            code: 'QUOTA_EXCEEDED',
+            kuota_bulanan: statusLangganan.kuota_bulanan,
+            terpakai_bulan_ini: statusLangganan.terpakai_bulan_ini,
+            periode_bulan: statusLangganan.periode_bulan,
+          });
+      }
+
+      const batasMb = statusLangganan.maks_ukuran_mb;
       if (berkas.size > batasMb * 1024 * 1024) {
+        const saranUpgrade = !statusLangganan.is_premium && !statusLangganan.is_admin
+          ? ` Upgrade ke paket Premium untuk batas ukuran berkas hingga ${config.PREMIUM_MAX_FILE_MB} MB.`
+          : '';
         throw new AppError(400,
           `Ukuran berkas ${ukuranTerbaca(berkas.size)} melebihi batas ${batasMb} MB `
-          + 'yang ditetapkan pada panel Pengaturan AI.',
-          { maks_ukuran_mb: batasMb, ukuran_byte: berkas.size });
+          + `untuk paket ${statusLangganan.paket}.${saranUpgrade}`,
+          {
+            code: 'FILE_SIZE_EXCEEDED',
+            maks_ukuran_mb: batasMb,
+            ukuran_byte: berkas.size,
+            paket: statusLangganan.paket,
+          });
       }
 
       if (path.extname(berkas.originalname).toLowerCase() === '.doc') {
@@ -140,6 +163,10 @@ function createDocumentsRouter({
         db.insertResult(rekaman);
       } else {
         console.log('[simpan] simpanRiwayat=false -> hasil tidak dimasukkan ke riwayat.');
+      }
+
+      if (req.pengguna && req.pengguna.id) {
+        db.recordQuotaUsage(req.pengguna.id, rekaman.id, statusLangganan.periode_bulan, rekaman.created_at);
       }
 
       res.status(201).json(rekaman);

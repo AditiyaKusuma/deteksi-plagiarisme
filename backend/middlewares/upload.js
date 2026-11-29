@@ -35,7 +35,35 @@ function createUploadMiddleware(config) {
     });
   }
 
-  return { upload, terimaBerkas };
+  const penyimpananBukti = multer.diskStorage({
+    destination: (req, file, cb) => cb(null, config.PROOF_DIR),
+    filename: (req, file, cb) => {
+      const ekstensi = path.extname(file.originalname).toLowerCase();
+      cb(null, `bukti-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ekstensi}`);
+    },
+  });
+
+  const uploadBukti = multer({
+    storage: penyimpananBukti,
+    limits: { fileSize: config.MAX_PROOF_SIZE, files: 1, fields: 10 },
+    fileFilter: (req, file, cb) => {
+      const ekstensi = path.extname(file.originalname).toLowerCase();
+      if (!config.ALLOWED_PROOF_EXT.includes(ekstensi)) {
+        return cb(new AppError(400,
+          'Format bukti pembayaran tidak didukung. Gunakan JPG, PNG, WEBP, atau PDF (maksimal 5 MB).'));
+      }
+      return cb(null, true);
+    },
+  });
+
+  function terimaBukti(req, res, next) {
+    uploadBukti.any()(req, res, (err) => {
+      if (err) return next(err);
+      return next();
+    });
+  }
+
+  return { upload, terimaBerkas, uploadBukti, terimaBukti };
 }
 
 module.exports = { createUploadMiddleware };

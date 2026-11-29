@@ -5,6 +5,7 @@ import {
   BookOpen,
   CheckCircle2,
   CloudUpload,
+  Crown,
   FileText,
   Info,
   Loader2,
@@ -18,9 +19,10 @@ import {
 import PageHeader from '@/components/PageHeader.vue';
 import FileTypeIcon from '@/components/FileTypeIcon.vue';
 import UiAlert from '@/components/UiAlert.vue';
-import { health, request, errorMessage, TIMEOUT_UPLOAD } from '@/lib/api';
-import { extensionOf, formatBytes } from '@/lib/format';
-import { btn, inputClass } from '@/lib/ui';
+import { health, fetchSubscription, request, errorMessage, TIMEOUT_UPLOAD } from '@/lib/api';
+import { extensionOf, formatBytes, formatDateShort } from '@/lib/format';
+import { syncSessionUser } from '@/stores/auth';
+import { badge, btn, inputClass } from '@/lib/ui';
 
 const router = useRouter();
 
@@ -30,8 +32,9 @@ const errors = ref({ judul: '', file: '' });
 const submitted = ref(false);
 const dragging = ref(false);
 const uploading = ref(false);
-const maxMb = ref(10);
+const maxMb = ref(50);
 const maxBytes = computed(() => maxMb.value * 1024 * 1024);
+const subscription = ref(null);
 const alert = ref(null);
 
 const fileInput = ref(null);
@@ -121,6 +124,22 @@ function pesanGagal(err) {
       login: true,
     };
   }
+  if (err?.status === 402 || err?.detail?.code === 'QUOTA_EXCEEDED') {
+    return {
+      variant: 'warning',
+      title: 'Kuota pemeriksaan gratis bulan ini habis',
+      message: errorMessage(err),
+      upgrade: true,
+    };
+  }
+  if (err?.detail?.code === 'FILE_SIZE_EXCEEDED' && !subscription.value?.is_premium) {
+    return {
+      variant: 'warning',
+      title: 'Ukuran berkas melebihi batas paket Gratis',
+      message: errorMessage(err),
+      upgrade: true,
+    };
+  }
   if (err?.network) {
     return {
       variant: 'danger',
@@ -184,11 +203,21 @@ async function kirim() {
 
 onMounted(async () => {
   try {
-    const info = await health();
-    const mb = Number(info?.ai_config?.maks_ukuran_mb);
-    if (mb >= 1) maxMb.value = mb;
+    const subRes = await fetchSubscription();
+    if (subRes?.subscription) {
+      subscription.value = subRes.subscription;
+      const mb = Number(subRes.subscription.maks_ukuran_mb);
+      if (mb >= 1) maxMb.value = mb;
+    }
+    if (subRes?.user) syncSessionUser(subRes.user);
   } catch {
-    /* batas bawaan 10 MB tetap dipakai */
+    try {
+      const info = await health();
+      const mb = Number(info?.pembayaran?.free_maks_mb || info?.ai_config?.maks_ukuran_mb);
+      if (mb >= 1) maxMb.value = mb;
+    } catch {
+      /* batas bawaan 50 MB tetap dipakai */
+    }
   }
 });
 </script>
@@ -223,6 +252,45 @@ onMounted(async () => {
         Lihat hasil &amp; detail
       </li>
     </ol>
+
+    <!-- Status kuota & paket -->
+    <div
+      v-if="subscription"
+      class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-sm"
+      :class="
+        subscription.kuota_habis
+          ? 'border-rose-200 bg-rose-50/80 text-rose-900'
+          : subscription.is_premium
+            ? 'border-amber-200 bg-amber-50/70 text-amber-950'
+            : 'border-slate-200 bg-white text-slate-700'
+      "
+    >
+      <div class="flex flex-wrap items-center gap-2.5">
+        <span :class="badge(subscription.is_premium ? 'amber' : subscription.kuota_habis ? 'rose' : 'blue')">
+          <Crown v-if="subscription.is_premium" class="h-3.5 w-3.5" />
+          Paket {{ subscription.paket }}
+        </span>
+        <span v-if="subscription.unlimited" class="text-xs font-medium">
+          Pemeriksaan <strong>tanpa batas</strong> &middot; maks. <strong>{{ maxMb }} MB</strong>
+          <template v-if="subscription.premium_berakhir">
+            &middot; aktif hingga {{ formatDateShort(subscription.premium_berakhir) }}
+          </template>
+        </span>
+        <span v-else class="text-xs font-medium">
+          Kuota bulan ini: <strong>{{ subscription.terpakai_bulan_ini }} / {{ subscription.kuota_bulanan }}</strong>
+          ({{ subscription.kuota_habis ? 'habis' : `tersisa ${subscription.sisa_kuota}` }})
+          &middot; maks. <strong>{{ maxMb }} MB</strong>
+        </span>
+      </div>
+      <RouterLink
+        v-if="!subscription.is_premium && !subscription.is_admin"
+        to="/langganan"
+        :class="btn(subscription.kuota_habis ? 'primary' : 'subtle', 'xs')"
+      >
+        <Crown class="h-3.5 w-3.5" />
+        Upgrade Premium (Unlimited · 100 MB)
+      </RouterLink>
+    </div>
 
     <div class="grid gap-6 lg:grid-cols-12">
       <!-- Form -->
@@ -410,6 +478,14 @@ onMounted(async () => {
               class="mt-2 inline-flex text-sm font-semibold underline"
             >
               Masuk kembali
+            </RouterLink>
+            <RouterLink
+              v-if="alert.upgrade"
+              to="/langganan"
+              :class="btn('primary', 'xs', 'mt-3')"
+            >
+              <Crown class="h-3.5 w-3.5" />
+              Lihat Paket Premium
             </RouterLink>
           </UiAlert>
 

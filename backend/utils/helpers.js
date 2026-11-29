@@ -45,6 +45,17 @@ function buatIdPengguna() {
   return `USR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
+/** Membuat ID transaksi pembayaran: INV-YYYYMMDD-XXXXXXXX. */
+function buatIdTransaksi(tanggal = new Date()) {
+  const ymd = tanggal.toISOString().slice(0, 10).replace(/-/g, '');
+  return `INV-${ymd}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+/** Mengambil kunci periode bulan saat ini (YYYY-MM). */
+function periodeBulanSekarang(tanggal = new Date()) {
+  return tanggal.toISOString().slice(0, 7);
+}
+
 /** Menghapus berkas unggahan secara aman. */
 function hapusBerkas(file) {
   if (!file || !file.path) return;
@@ -86,6 +97,8 @@ module.exports = {
   normalisasiJenisDokumen,
   buatIdHasil,
   buatIdPengguna,
+  buatIdTransaksi,
+  periodeBulanSekarang,
   hapusBerkas,
   keAngka,
   batasiAngka,

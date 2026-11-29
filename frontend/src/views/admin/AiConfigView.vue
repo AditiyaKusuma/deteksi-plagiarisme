@@ -62,7 +62,7 @@ const DEFAULT_CONFIG = {
   timeout: 60,
   ambangTinggi: 50,
   ambangSedang: 20,
-  maksUkuran: 10,
+  maksUkuran: 100,
   simpanRiwayat: true,
   tampilSumber: true,
   koreksiOtomatis: false,
@@ -81,7 +81,7 @@ const form = reactive({
   timeout: 60,
   ambangTinggi: 50,
   ambangSedang: 20,
-  maksUkuran: 10,
+  maksUkuran: 100,
   simpanRiwayat: true,
   tampilSumber: true,
   koreksiOtomatis: false,
@@ -190,7 +190,7 @@ const validation = computed(() => {
       temperature > 1,
     maxToken: maxToken < 256 || maxToken > 32000,
     timeout: timeout < 5 || timeout > 120,
-    maksUkuran: maxSize < 1 || maxSize > 50,
+    maksUkuran: maxSize < 1 || maxSize > 100,
     ambangTinggi: !(high >= 1 && high <= 100),
     ambangSedang: !(medium >= 0 && medium <= 100 && medium < high),
   };
@@ -205,7 +205,7 @@ const validation = computed(() => {
   if (fields.suhu) messages.push('Suhu harus berada pada rentang 0 sampai 1.');
   if (fields.maxToken) messages.push('Batas maksimal token harus antara 256 dan 32.000.');
   if (fields.timeout) messages.push('Waktu tunggu harus antara 5 dan 120 detik.');
-  if (fields.maksUkuran) messages.push('Ukuran maksimal dokumen harus antara 1 dan 50 MB.');
+  if (fields.maksUkuran) messages.push('Ukuran maksimal dokumen harus antara 1 dan 100 MB.');
   if (fields.ambangTinggi) messages.push('Ambang batas tinggi harus antara 1 dan 100.');
   if (fields.ambangSedang) {
     messages.push('Ambang batas sedang harus lebih kecil daripada ambang batas tinggi.');
@@ -740,7 +740,7 @@ onMounted(loadConfig);
                     v-model.number="form.maksUkuran"
                     type="number"
                     min="1"
-                    max="50"
+                    max="100"
                     step="1"
                     :class="inputClass(touched && fieldErrors.maksUkuran, 'pr-12')"
                     :disabled="loading"
@@ -748,7 +748,7 @@ onMounted(loadConfig);
                   <span class="pointer-events-none absolute right-3.5 top-1/2 mt-0.5 -translate-y-1/2 text-sm text-slate-400">MB</span>
                 </div>
                 <p v-if="touched && fieldErrors.maksUkuran" class="field-error">
-                  Ukuran maksimal dokumen harus antara 1 dan 50 MB.
+                  Ukuran maksimal dokumen harus antara 1 dan 100 MB.
                 </p>
               </div>
             </div>

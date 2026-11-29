@@ -17,6 +17,7 @@ const { notFoundHandler, createErrorHandler } = require('./middlewares/errorHand
 const { createExtractorService } = require('./services/extractor');
 const { createAiConfigService } = require('./services/aiConfig');
 const { createLlmService } = require('./services/llm');
+const { createPaymentService } = require('./services/payment');
 const { createApiRouter } = require('./routes');
 
 const JALUR_INTERNAL = [
@@ -48,6 +49,7 @@ function createApp(configOverrides = {}) {
   const extractorService = createExtractorService(config);
   const aiConfigService = createAiConfigService({ config, db });
   const llmService = createLlmService({ config, aiConfigService, extractorService });
+  const paymentService = createPaymentService({ config, db, aiConfigService });
 
   const apiLimiter = createRateLimiter({
     windowMs: config.RATE_LIMIT_WINDOW_MS,
@@ -123,6 +125,7 @@ function createApp(configOverrides = {}) {
     aiConfigService,
     extractorService,
     llmService,
+    paymentService,
   });
 
   app.use('/api', apiLimiter, apiRouter);
@@ -178,6 +181,7 @@ function createApp(configOverrides = {}) {
     config,
     db,
     aiConfigService,
+    paymentService,
     cleanup,
   };
 
@@ -186,6 +190,7 @@ function createApp(configOverrides = {}) {
     config,
     db,
     aiConfigService,
+    paymentService,
     cleanup,
   };
 }

@@ -39,6 +39,12 @@ const routes = [
         component: () => import('@/views/ProfileView.vue'),
         meta: { title: 'Profil & Keamanan', requiresAuth: true },
       },
+      {
+        path: 'langganan',
+        name: 'pricing',
+        component: () => import('@/views/PricingView.vue'),
+        meta: { title: 'Paket & Pembayaran Premium' },
+      },
     ],
   },
   {
@@ -76,6 +82,12 @@ const routes = [
         name: 'admin-history',
         component: () => import('@/views/admin/AdminHistoryView.vue'),
         meta: { title: 'Riwayat Pemeriksaan' },
+      },
+      {
+        path: 'pembayaran',
+        name: 'admin-payments',
+        component: () => import('@/views/admin/AdminPaymentsView.vue'),
+        meta: { title: 'Pembayaran Premium' },
       },
       {
         path: 'ai',

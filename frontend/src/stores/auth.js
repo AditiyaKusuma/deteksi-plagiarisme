@@ -10,6 +10,7 @@ export const auth = state;
 
 export const isAuthenticated = computed(() => Boolean(state.token && state.session));
 export const isAdmin = computed(() => state.session?.peran === 'Administrator');
+export const isPremium = computed(() => Boolean(state.session?.is_premium));
 export const displayName = computed(() => state.session?.nama || 'Pengguna');
 
 export function refreshAuth() {

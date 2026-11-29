@@ -18,8 +18,14 @@ API dengan **JSON mode / structured output**.
   HMAC-SHA256; kata sandi disimpan sebagai hash `scrypt` (bukan teks biasa).
 - **Riwayat pemeriksaan** — daftar/detail/hapus hasil, filter NIM, klasifikasi,
   dan paging.
-- **Panel Admin** — kelola pengguna, dokumen, riwayat, serta konfigurasi
-  penyedia AI (penyedia, model, ambang klasifikasi, batas ukuran berkas).
+- **Panel Admin** — kelola pengguna, dokumen, riwayat, verifikasi pembayaran
+  premium, serta konfigurasi penyedia AI (penyedia, model, ambang klasifikasi,
+  batas ukuran berkas).
+- **Langganan & Pembayaran Premium (Hybrid)** — paket Gratis (3× cek/bulan,
+  maks. 50 MB), Premium Bulanan Rp25.000 (30 hari, unlimited, maks. 100 MB),
+  dan Premium Semester Rp100.000 (180 hari, unlimited, maks. 100 MB); mendukung
+  **Midtrans Snap (Sandbox/Production + webhook SHA-512 & sync status)** serta
+  **Transfer Manual + unggah bukti & verifikasi Admin**.
 - **Fallback simulasi** — mode demo tanpa kunci API (`LLM_FALLBACK_SIMULASI=true`).
 - **Penanganan error rapi** — kegagalan/timeout LLM atau JSON tidak sah dibalas
   HTTP 500 tanpa mematikan proses Node.js.
@@ -112,6 +118,12 @@ Variabel penting:
 | `PORT` / `HOST` | Bawaan `3000` / `0.0.0.0`. |
 | `CORS_ORIGIN` | Origin frontend diizinkan, `*` untuk semua. |
 | `DATA_DIR` | Lokasi penyimpanan data; kosong = folder `data` di proyek. |
+| `FREE_QUOTA_PER_MONTH` | Kuota pemeriksaan bulanan akun Gratis (bawaan `3`). |
+| `FREE_MAX_FILE_MB` / `PREMIUM_MAX_FILE_MB` | Batas ukuran berkas akun Gratis (`50` MB) dan Premium (`100` MB). |
+| `MIDTRANS_IS_PRODUCTION` | `false` untuk Sandbox, `true` untuk Production (uang asli). |
+| `MIDTRANS_SERVER_KEY` / `MIDTRANS_CLIENT_KEY` | Kunci API Midtrans; kosong = metode Midtrans nonaktif (Transfer Manual tetap aktif). |
+| `PAYMENT_MANUAL_ENABLED` | Aktifkan metode Transfer Manual + Verifikasi Admin (bawaan `true`). |
+| `PAYMENT_BANK_NAME` / `ACCOUNT` / `HOLDER` | Info rekening tujuan untuk Transfer Manual. |
 
 Contoh base URL penyedia:
 
@@ -172,9 +184,9 @@ database SQLite sementara menggunakan runner bawaan `node:test`.
 Seluruh antarmuka berada di `frontend/src` sebagai komponen Single File
 Component (`.vue`) dengan vue-router (history mode) dan Tailwind CSS v4.
 
-- **Rute pengguna:** `/`, `/upload`, `/riwayat`, `/hasil/:id`.
+- **Rute pengguna:** `/`, `/upload`, `/riwayat`, `/hasil/:id`, `/profil`, `/langganan`.
 - **Rute auth:** `/login` (masuk/daftar mahasiswa), `/login-admin`.
-- **Rute admin:** `/admin/pengguna`, `/admin/dokumen`, `/admin/riwayat`, `/admin/ai`.
+- **Rute admin:** `/admin/pengguna`, `/admin/dokumen`, `/admin/riwayat`, `/admin/pembayaran`, `/admin/ai`.
 - **Guard rute:** halaman pengguna memerlukan sesi; halaman admin memerlukan
   peran `Administrator`; akun yang sudah masuk diarahkan menjauh dari halaman login.
 - **Kompatibilitas tautan lama:** `/upload.html`, `/result.html?id=...`,
@@ -214,9 +226,21 @@ npm run preview   # pratinjau hasil build
 | GET | `/api/auth/me` | Baca profil akun yang sedang masuk. |
 | PATCH | `/api/auth/profile` | Ubah nama & NIM akun sendiri. |
 | PATCH | `/api/auth/password` | Ganti kata sandi akun sendiri (cabut token lama). |
+| GET | `/api/plans` | Daftar paket Gratis & Premium beserta konfigurasi metode bayar. |
+| GET | `/api/subscription/me` | Status langganan aktif, sisa kuota bulanan, dan batas ukuran berkas. |
+| POST | `/api/payments/checkout` | Buat transaksi pembayaran Premium (`midtrans` atau `manual`). |
+| GET | `/api/payments/history` | Riwayat transaksi & invoice milik pengguna sendiri. |
+| POST | `/api/payments/:id/proof` | Unggah bukti transfer manual (JPG/PNG/WEBP/PDF, maks. 5 MB). |
+| GET | `/api/payments/:id/proof` | Lihat berkas bukti transfer (hanya pemilik/admin). |
+| POST | `/api/payments/:id/sync` | Sinkronisasi status pembayaran langsung ke Midtrans API. |
+| POST | `/api/payments/:id/cancel` | Batalkan transaksi yang belum dibayar. |
+| POST | `/api/payments/webhook` | Webhook callback Midtrans (verifikasi SHA-512 `signature_key`). |
 | GET | `/api/admin/users` | Daftar pengguna (UC-09) [admin]. |
 | PATCH | `/api/admin/users/:id/status` | Aktifkan / nonaktifkan akun pengguna [admin]. |
 | PATCH | `/api/admin/users/:id/role` | Ubah peran pengguna (Mahasiswa / Administrator) [admin]. |
+| PATCH | `/api/admin/users/:id/subscription` | Ubah status paket Premium / Gratis pengguna secara manual [admin]. |
+| GET | `/api/admin/payments` | Daftar seluruh transaksi pembayaran & ringkasan pendapatan [admin]. |
+| PATCH | `/api/admin/payments/:id/verify` | Setujui / tolak pembayaran Transfer Manual [admin]. |
 | GET | `/api/admin/documents` | Seluruh dokumen diunggah (UC-10) [admin]. |
 | GET | `/api/admin/histories` | Seluruh riwayat (UC-11) [admin]. |
 | GET | `/api/admin/ai-config` | Baca konfigurasi AI (UC-12) [admin]. |

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   BookOpenCheck,
   Clock3,
+  Crown,
   FileSearch,
   FolderOpen,
   RefreshCw,
@@ -17,8 +18,8 @@ import EmptyState from '@/components/EmptyState.vue';
 import LoadingState from '@/components/LoadingState.vue';
 import UiAlert from '@/components/UiAlert.vue';
 import { auth } from '@/stores/auth';
-import { request, errorMessage } from '@/lib/api';
-import { formatDateTimeShort, initials, scoreLevel } from '@/lib/format';
+import { request, errorMessage, updateAdminUserSubscription } from '@/lib/api';
+import { formatDateShort, formatDateTimeShort, initials, scoreLevel } from '@/lib/format';
 import { btn, inputClass, badge } from '@/lib/ui';
 
 const isDev = import.meta.env.DEV;
@@ -49,6 +50,9 @@ function normalizeUser(user) {
     email: String(user.email || ''),
     peran: user.peran || '',
     status: user.status || '',
+    paket: user.paket || 'Gratis',
+    isPremium: Boolean(user.is_premium),
+    premiumBerakhir: user.premium_berakhir || null,
     createdAt: user.dibuat || null,
     lastLogin: user.terakhir_masuk || null,
     documentCount: Number(user.jumlah_dokumen) || 0,
@@ -252,6 +256,44 @@ async function toggleUserRole(user) {
   }
 }
 
+async function toggleUserPremium(user) {
+  if (!user || actionBusy.value) return;
+  actionBusy.value = true;
+  actionAlert.value = null;
+  const nextPaket = user.isPremium ? 'Gratis' : 'Premium';
+  try {
+    const res = await updateAdminUserSubscription(user.id, {
+      paket: nextPaket,
+      durasi_hari: 30,
+    });
+    const u = res?.user;
+    if (u) {
+      user.paket = u.paket || nextPaket;
+      user.isPremium = Boolean(u.is_premium);
+      user.premiumBerakhir = u.premium_berakhir || null;
+      const target = users.value.find((item) => item.id === user.id);
+      if (target) {
+        target.paket = user.paket;
+        target.isPremium = user.isPremium;
+        target.premiumBerakhir = user.premiumBerakhir;
+      }
+    }
+    actionAlert.value = {
+      variant: 'success',
+      title: 'Langganan diperbarui',
+      message: res?.message || `Paket akun diperbarui menjadi ${nextPaket}.`,
+    };
+  } catch (err) {
+    actionAlert.value = {
+      variant: 'danger',
+      title: 'Gagal memperbarui langganan',
+      message: errorMessage(err),
+    };
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
 function averageLevel(user) {
   return scoreLevel(Number(user.averageScore) || 0);
 }
@@ -361,6 +403,7 @@ onBeforeUnmount(() => {
               <th class="px-5 py-3 font-semibold">Pengguna</th>
               <th class="px-4 py-3 font-semibold">NIM</th>
               <th class="px-4 py-3 font-semibold">Email</th>
+              <th class="px-4 py-3 font-semibold">Paket</th>
               <th class="px-4 py-3 font-semibold">Status</th>
               <th class="px-4 py-3 text-center font-semibold">Dokumen</th>
               <th class="px-4 py-3 text-center font-semibold">Pemeriksaan</th>
@@ -386,6 +429,12 @@ onBeforeUnmount(() => {
               </td>
               <td class="px-4 py-3 text-sm text-slate-600">{{ user.nim || '—' }}</td>
               <td class="px-4 py-3 text-sm text-slate-600">{{ user.email }}</td>
+              <td class="px-4 py-3">
+                <span :class="badge(user.isPremium ? 'amber' : 'slate')">
+                  <Crown v-if="user.isPremium" class="h-3 w-3" />
+                  {{ user.isPremium ? 'Premium' : 'Gratis' }}
+                </span>
+              </td>
               <td class="px-4 py-3">
                 <span :class="badge(isAktif(user.status) ? 'emerald' : 'rose')">{{ user.status || '—' }}</span>
               </td>
@@ -424,6 +473,10 @@ onBeforeUnmount(() => {
           </div>
           <div class="flex flex-wrap gap-2">
             <span :class="badge('blue')">{{ selected.peran }}</span>
+            <span :class="badge(selected.isPremium ? 'amber' : 'slate')">
+              <Crown v-if="selected.isPremium" class="h-3 w-3" />
+              {{ selected.isPremium ? `Premium s.d. ${formatDateShort(selected.premiumBerakhir)}` : 'Gratis' }}
+            </span>
             <span :class="badge(isAktif(selected.status) ? 'emerald' : 'rose')">{{ selected.status || '—' }}</span>
           </div>
         </div>
@@ -458,6 +511,15 @@ onBeforeUnmount(() => {
             @click="toggleUserRole(selected)"
           >
             Jadikan {{ selected.peran === 'Administrator' ? 'Mahasiswa' : 'Administrator' }}
+          </button>
+          <button
+            type="button"
+            :class="btn(selected.isPremium ? 'danger-soft' : 'subtle', 'sm')"
+            :disabled="actionBusy"
+            @click="toggleUserPremium(selected)"
+          >
+            <Crown class="h-3.5 w-3.5" />
+            {{ selected.isPremium ? 'Kembalikan ke Gratis' : 'Aktifkan Premium (30 hr)' }}
           </button>
         </div>
 

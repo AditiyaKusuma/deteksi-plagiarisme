@@ -161,3 +161,27 @@ export function numberOrZero(value) {
   const n = Number(value);
   return Number.isNaN(n) ? 0 : n;
 }
+
+export function formatRupiah(value) {
+  const n = Math.round(Number(value) || 0);
+  try {
+    return new Intl.NumberFormat('id-ID', {
+      style: 'currency',
+      currency: 'IDR',
+      maximumFractionDigits: 0,
+    }).format(n);
+  } catch {
+    return `Rp${n.toLocaleString('id-ID')}`;
+  }
+}
+
+export function paymentStatusMeta(status) {
+  const key = String(status || '').toLowerCase();
+  if (key === 'paid') return { label: 'Lunas', tone: 'emerald' };
+  if (key === 'waiting_verification') return { label: 'Menunggu Verifikasi', tone: 'blue' };
+  if (key === 'pending') return { label: 'Menunggu Bayar', tone: 'amber' };
+  if (key === 'rejected') return { label: 'Ditolak', tone: 'rose' };
+  if (key === 'expired') return { label: 'Kedaluwarsa', tone: 'slate' };
+  if (key === 'cancelled') return { label: 'Dibatalkan', tone: 'slate' };
+  return { label: status || '—', tone: 'slate' };
+}

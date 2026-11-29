@@ -3,12 +3,13 @@
 const express = require('express');
 const pkg = require('../../package.json');
 
-function createHealthRouter({ config, db, aiConfigService }) {
+function createHealthRouter({ config, db, aiConfigService, paymentService }) {
   const router = express.Router();
 
   router.get('/health', (req, res) => {
     const k = aiConfigService.konfigLlm();
     const siap = aiConfigService.llmSiap();
+    const payCfg = paymentService ? paymentService.getPublicPaymentConfig() : null;
 
     res.json({
       status: 'success',
@@ -39,6 +40,13 @@ function createHealthRouter({ config, db, aiConfigService }) {
       total_hasil: db.countResults(),
       total_pengguna: db.countUsers(),
       maks_ukuran_mb: k.maksUkuranMb,
+      pembayaran: {
+        midtrans_aktif: Boolean(payCfg && payCfg.midtrans_aktif),
+        manual_aktif: Boolean(payCfg && payCfg.manual_aktif),
+        free_kuota_bulanan: config.FREE_QUOTA_PER_MONTH,
+        free_maks_mb: config.FREE_MAX_FILE_MB,
+        premium_maks_mb: config.PREMIUM_MAX_FILE_MB,
+      },
       ai_config: {
         tersimpan: aiConfigService.panelAiTersimpan(),
         aktif: k.aktif,

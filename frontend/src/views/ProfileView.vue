@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue';
 import {
   CheckCircle2,
+  Crown,
   Eye,
   EyeOff,
   Hash,
@@ -165,15 +166,29 @@ onMounted(loadProfile);
 
           <div class="flex flex-wrap items-center gap-2">
             <span :class="badge('blue')">{{ user?.peran || 'Mahasiswa' }}</span>
+            <span :class="badge(user?.is_premium ? 'amber' : 'slate')">
+              <Crown v-if="user?.is_premium" class="h-3.5 w-3.5" />
+              {{ user?.is_premium ? 'Premium' : 'Gratis' }}
+            </span>
             <span :class="badge(String(user?.status).toLowerCase() === 'aktif' ? 'emerald' : 'rose')">
               {{ user?.status || 'Aktif' }}
             </span>
+            <RouterLink to="/langganan" :class="btn('subtle', 'xs')">
+              <Crown class="h-3.5 w-3.5" />
+              {{ user?.is_premium ? 'Kelola Langganan' : 'Upgrade Premium' }}
+            </RouterLink>
           </div>
         </div>
 
-        <dl class="mt-4 grid gap-3 border-t border-slate-100 pt-4 text-xs text-slate-500 sm:grid-cols-2">
+        <dl class="mt-4 grid gap-3 border-t border-slate-100 pt-4 text-xs text-slate-500 sm:grid-cols-3">
           <div>Terdaftar: <strong class="text-slate-700">{{ formatDateTimeShort(user?.dibuat) }}</strong></div>
           <div>Terakhir masuk: <strong class="text-slate-700">{{ formatDateTimeShort(user?.terakhir_masuk) }}</strong></div>
+          <div>
+            Masa aktif Premium:
+            <strong class="text-slate-700">
+              {{ user?.is_premium ? formatDateTimeShort(user?.premium_berakhir) : 'Paket Gratis (3×/bulan)' }}
+            </strong>
+          </div>
         </dl>
       </section>
 

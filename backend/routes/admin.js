@@ -12,6 +12,7 @@ function createAdminRouter({
   uploadLimiter,
   aiConfigService,
   llmService,
+  paymentService,
 }) {
   const router = express.Router();
   const { wajibLogin, wajibAdmin } = authMiddleware;
@@ -109,6 +110,7 @@ function createAdminRouter({
         mahasiswa: semuaPengguna.filter((u) => u.peran === config.PERAN_MAHASISWA).length,
         administrator: semuaPengguna.filter((u) => u.peran === config.PERAN_ADMIN).length,
         aktif: semuaPengguna.filter((u) => u.status === config.STATUS_AKTIF).length,
+        premium: semuaPengguna.filter((u) => paymentService.isUserPremium(u)).length,
       },
       data: halaman,
     });
@@ -176,6 +178,103 @@ function createAdminRouter({
         status: 'success',
         message: `Peran akun ${diperbarui.nama} diperbarui menjadi ${peranBaru}.`,
         user: publikPengguna(diperbarui),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* ------------ PATCH /api/admin/users/:id/subscription -------------------- */
+  router.patch('/admin/users/:id/subscription', wajibLogin, wajibAdmin, (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const paket = ambilField(req.body, 'paket', 'tier', 'plan');
+      const durasiHari = req.body && (req.body.durasi_hari ?? req.body.durasi ?? 30);
+
+      const diperbarui = paymentService.adminUpdateUserSubscription(req.pengguna, id, {
+        paket,
+        durasi_hari: durasiHari,
+      });
+      const publik = publikPengguna(diperbarui);
+      console.log(`[admin] langganan ${diperbarui.email} -> ${publik.paket} oleh ${req.pengguna.email}`);
+
+      res.json({
+        status: 'success',
+        message: publik.is_premium
+          ? `Akun ${diperbarui.nama} berhasil diaktifkan menjadi Premium.`
+          : `Akun ${diperbarui.nama} dikembalikan ke paket Gratis.`,
+        user: publik,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* ------------------- GET /api/admin/payments ----------------------------- */
+  router.get('/admin/payments', wajibLogin, wajibAdmin, (req, res) => {
+    const kataKunci = ambilField(req.query, 'q').toLowerCase();
+    const status    = ambilField(req.query, 'status').toLowerCase();
+    const metode    = ambilField(req.query, 'metode', 'method').toLowerCase();
+    const limit     = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+    const offset    = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+
+    const semua = db.listAllTransactions();
+    let data = semua;
+
+    if (status) {
+      data = data.filter((t) => String(t.status || '').toLowerCase() === status);
+    }
+    if (metode) {
+      data = data.filter((t) => String(t.metode || '').toLowerCase() === metode);
+    }
+    if (kataKunci) {
+      data = data.filter((t) => [t.id, t.user_nama, t.user_email, t.user_nim, t.paket_nama, t.metode]
+        .some((nilai) => String(nilai || '').toLowerCase().includes(kataKunci)));
+    }
+
+    const halaman = data.slice(offset, offset + limit);
+    const lunas = semua.filter((t) => t.status === 'paid');
+    const totalPendapatan = lunas.reduce((sum, t) => sum + (Number(t.nominal) || 0), 0);
+    const semuaPengguna = db.listUsers();
+
+    res.set('X-Total-Count', String(data.length));
+    res.json({
+      status: 'success',
+      total: data.length,
+      count: halaman.length,
+      limit,
+      offset,
+      ringkasan: {
+        total_transaksi: semua.length,
+        total_pendapatan: totalPendapatan,
+        lunas: lunas.length,
+        menunggu_verifikasi: semua.filter((t) => t.status === 'waiting_verification').length,
+        pending: semua.filter((t) => t.status === 'pending').length,
+        ditolak: semua.filter((t) => t.status === 'rejected').length,
+        pengguna_premium: semuaPengguna.filter((u) => paymentService.isUserPremium(u)).length,
+      },
+      data: halaman,
+    });
+  });
+
+  /* -------------- PATCH /api/admin/payments/:id/verify --------------------- */
+  router.patch('/admin/payments/:id/verify', wajibLogin, wajibAdmin, (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const aksi = ambilField(req.body, 'aksi', 'action', 'status');
+      const catatan = ambilField(req.body, 'catatan', 'catatan_admin', 'note');
+
+      const result = paymentService.verifyManualTransaction(req.pengguna, id, { aksi, catatan });
+      console.log(`[admin] verifikasi transaksi ${result.transaction.id} -> ${result.transaction.status} `
+        + `oleh ${req.pengguna.email}`);
+
+      res.json({
+        status: 'success',
+        message: result.transaction.status === 'paid'
+          ? `Pembayaran ${result.transaction.id} disetujui. Akun Premium pengguna telah aktif.`
+          : `Pembayaran ${result.transaction.id} ditolak.`,
+        transaction: result.transaction,
+        user: result.user ? publikPengguna(result.user) : null,
       });
     } catch (err) {
       next(err);

@@ -1,0 +1,206 @@
+'use strict';
+
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const { AppError } = require('../utils/errors');
+const { ambilField, hapusBerkas } = require('../utils/helpers');
+const { publikPengguna } = require('./auth');
+
+function createPaymentsRouter({
+  config,
+  db,
+  authMiddleware,
+  uploadMiddleware,
+  paymentService,
+}) {
+  const router = express.Router();
+  const { wajibLogin } = authMiddleware;
+  const { terimaBukti } = uploadMiddleware;
+
+  /* ------------------------- GET /api/plans -------------------------------- */
+  router.get('/plans', (req, res) => {
+    res.json({
+      status: 'success',
+      plans: db.listPlans(),
+      payment_config: paymentService.getPublicPaymentConfig(),
+    });
+  });
+
+  /* --------------------- GET /api/subscription/me -------------------------- */
+  router.get('/subscription/me', wajibLogin, (req, res) => {
+    const subscription = paymentService.getSubscriptionStatus(req.pengguna);
+    res.json({
+      status: 'success',
+      subscription,
+      user: publikPengguna(req.pengguna),
+      plans: db.listPlans(),
+      payment_config: paymentService.getPublicPaymentConfig(),
+    });
+  });
+
+  /* --------------------- POST /api/payments/checkout ----------------------- */
+  router.post('/payments/checkout', wajibLogin, async (req, res, next) => {
+    try {
+      const body = req.body || {};
+      const paketKode = ambilField(body, 'paket_kode', 'paket', 'plan', 'plan_code');
+      const metode = ambilField(body, 'metode', 'method', 'payment_method') || 'manual';
+
+      const result = await paymentService.createCheckout(req.pengguna, {
+        paket_kode: paketKode,
+        metode,
+      });
+
+      console.log(`[payment] order baru ${result.transaction.id} (${result.transaction.paket_kode}, `
+        + `${result.transaction.metode}, Rp${result.transaction.nominal}) oleh ${req.pengguna.email}`);
+
+      res.status(201).json({
+        status: 'success',
+        message: metode.toLowerCase() === 'midtrans'
+          ? 'Transaksi Midtrans berhasil dibuat. Lanjutkan pembayaran pada jendela Midtrans.'
+          : 'Invoice Transfer Manual berhasil dibuat. Silakan transfer dan unggah bukti pembayaran.',
+        transaction: result.transaction,
+        payment_config: result.payment_config,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* --------------------- GET /api/payments/history ------------------------- */
+  router.get('/payments/history', wajibLogin, (req, res) => {
+    const data = db.listTransactionsByUser(req.pengguna.id);
+    res.json({
+      status: 'success',
+      total: data.length,
+      data,
+    });
+  });
+
+  /* --------------------- POST /api/payments/webhook ------------------------ */
+  // Endpoint callback dari Midtrans (tanpa wajibLogin, divalidasi dengan SHA-512 signature_key)
+  router.post('/payments/webhook', (req, res, next) => {
+    try {
+      const result = paymentService.handleMidtransWebhook(req.body || {});
+      console.log(`[payment] webhook Midtrans ${result.transaction.id} -> ${result.transaction.status}`
+        + (result.alreadyPaid ? ' (idempotent)' : ''));
+
+      res.json({
+        status: 'success',
+        order_id: result.transaction.id,
+        transaction_status: result.transaction.status,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* ----------------------- GET /api/payments/:id --------------------------- */
+  router.get('/payments/:id', wajibLogin, (req, res, next) => {
+    const id = String(req.params.id || '').trim();
+    const tx = db.findTransactionById(id);
+    if (!tx) {
+      return next(new AppError(404, `Transaksi "${id}" tidak ditemukan.`));
+    }
+    if (tx.user_id !== req.pengguna.id && req.pengguna.peran !== config.PERAN_ADMIN) {
+      return next(new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.'));
+    }
+
+    return res.json({
+      status: 'success',
+      transaction: tx,
+      payment_config: paymentService.getPublicPaymentConfig(),
+    });
+  });
+
+  /* -------------------- POST /api/payments/:id/proof ----------------------- */
+  router.post('/payments/:id/proof', wajibLogin, terimaBukti, (req, res, next) => {
+    const berkas = (req.files && req.files[0]) || null;
+    try {
+      const id = String(req.params.id || '').trim();
+      const catatan = ambilField(req.body, 'catatan', 'catatan_pengguna', 'note');
+      const updated = paymentService.uploadManualProof(req.pengguna, id, berkas, catatan);
+      console.log(`[payment] bukti bayar diunggah untuk ${updated.id} oleh ${req.pengguna.email}`);
+
+      res.json({
+        status: 'success',
+        message: 'Bukti pembayaran berhasil diunggah dan menunggu verifikasi Administrator.',
+        transaction: updated,
+      });
+    } catch (err) {
+      hapusBerkas(berkas);
+      next(err);
+    }
+  });
+
+  /* --------------------- GET /api/payments/:id/proof ----------------------- */
+  router.get('/payments/:id/proof', wajibLogin, (req, res, next) => {
+    const id = String(req.params.id || '').trim();
+    const tx = db.findTransactionById(id);
+    if (!tx) {
+      return next(new AppError(404, `Transaksi "${id}" tidak ditemukan.`));
+    }
+    if (tx.user_id !== req.pengguna.id && req.pengguna.peran !== config.PERAN_ADMIN) {
+      return next(new AppError(403, 'Akses ditolak: bukti pembayaran ini milik akun lain.'));
+    }
+    if (!tx.bukti || !tx.bukti.nama_tersimpan) {
+      return next(new AppError(404, 'Bukti pembayaran belum diunggah untuk transaksi ini.'));
+    }
+
+    const namaFile = path.basename(tx.bukti.nama_tersimpan);
+    const jalur = path.join(config.PROOF_DIR, namaFile);
+    if (!fs.existsSync(jalur)) {
+      return next(new AppError(404, 'Berkas bukti pembayaran tidak ditemukan di penyimpanan server.'));
+    }
+
+    if (tx.bukti.mime_type) res.type(tx.bukti.mime_type);
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${encodeURIComponent(tx.bukti.nama_asli || namaFile)}"`,
+    );
+    return res.sendFile(jalur);
+  });
+
+  /* --------------------- POST /api/payments/:id/sync ----------------------- */
+  router.post('/payments/:id/sync', wajibLogin, async (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const result = await paymentService.syncMidtransTransaction(req.pengguna, id);
+      const subscription = result.user
+        ? paymentService.getSubscriptionStatus(result.user)
+        : null;
+
+      res.json({
+        status: 'success',
+        message: result.message
+          || (result.transaction.status === 'paid'
+            ? 'Pembayaran terkonfirmasi! Akun Premium kamu sudah aktif.'
+            : `Status transaksi saat ini: ${result.transaction.status}.`),
+        transaction: result.transaction,
+        user: result.user ? publikPengguna(result.user) : null,
+        subscription,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* -------------------- POST /api/payments/:id/cancel ---------------------- */
+  router.post('/payments/:id/cancel', wajibLogin, (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const updated = paymentService.cancelTransaction(req.pengguna, id);
+      res.json({
+        status: 'success',
+        message: `Transaksi ${updated.id} berhasil dibatalkan.`,
+        transaction: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return router;
+}
+
+module.exports = { createPaymentsRouter };

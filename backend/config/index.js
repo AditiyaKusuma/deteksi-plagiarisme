@@ -1,5 +1,6 @@
 'use strict';
 
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
@@ -54,10 +55,13 @@ const ALIAS_STRUKTUR = {
 function loadConfig(overrides = {}) {
   const env = { ...process.env, ...overrides };
 
+  const IS_VERCEL = Boolean(env.VERCEL);
   const PORT = Number(env.PORT) || 3000;
   const HOST = env.HOST || '0.0.0.0';
   const DIST_DIR = path.join(ROOT_DIR, 'dist');
-  const DATA_DIR = env.DATA_DIR ? path.resolve(env.DATA_DIR) : path.join(ROOT_DIR, 'data');
+  const DATA_DIR = env.DATA_DIR
+    ? path.resolve(env.DATA_DIR)
+    : (IS_VERCEL ? path.join(os.tmpdir(), 'ippl-data') : path.join(ROOT_DIR, 'data'));
   const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
   const PROOF_DIR = path.join(UPLOAD_DIR, 'proofs');
   const SQLITE_FILE = path.join(DATA_DIR, 'ippl.db');
@@ -67,13 +71,20 @@ function loadConfig(overrides = {}) {
   const LEGACY_USERS_FILE     = path.join(DATA_DIR, 'users.json');
   const LEGACY_AI_CONFIG_FILE = path.join(DATA_DIR, 'ai-config.json');
 
-  // Default CORS: origin lokal yang aman (tidak terbuka '*' secara default).
-  const defaultOrigins = [
+  // Default CORS: origin lokal yang aman (+ domain otomatis Vercel bila berjalan di Vercel).
+  const originList = [
     `http://localhost:${PORT}`,
     `http://127.0.0.1:${PORT}`,
     'http://localhost:5173',
     'http://127.0.0.1:5173',
-  ].join(',');
+  ];
+  if (IS_VERCEL) {
+    if (env.VERCEL_URL) originList.push(`https://${String(env.VERCEL_URL).replace(/^https?:\/\//i, '')}`);
+    if (env.VERCEL_PROJECT_PRODUCTION_URL) {
+      originList.push(`https://${String(env.VERCEL_PROJECT_PRODUCTION_URL).replace(/^https?:\/\//i, '')}`);
+    }
+  }
+  const defaultOrigins = Array.from(new Set(originList)).join(',');
   const CORS_ORIGIN = String(env.CORS_ORIGIN || '').trim() || defaultOrigins;
 
   const LLM_API_KEY     = String(env.LLM_API_KEY || env.OPENAI_API_KEY || '').trim();
@@ -101,7 +112,9 @@ function loadConfig(overrides = {}) {
   const RATE_LIMIT_UPLOAD_MAX = Math.max(Number(env.RATE_LIMIT_UPLOAD_MAX) || 15, 1);
   const RATE_LIMIT_API_MAX    = Math.max(Number(env.RATE_LIMIT_API_MAX) || 300, 1);
 
-  const TRUST_PROXY = String(env.TRUST_PROXY || 'false').trim().toLowerCase() === 'true';
+  const TRUST_PROXY = env.TRUST_PROXY !== undefined
+    ? String(env.TRUST_PROXY).trim().toLowerCase() === 'true'
+    : IS_VERCEL;
 
   // ---- Pembayaran & Langganan Premium ----
   const FREE_QUOTA_PER_MONTH = Math.max(Number(env.FREE_QUOTA_PER_MONTH) || 3, 1);

@@ -67,9 +67,6 @@ export function saveLogin(payload) {
     paket: user.paket || 'Gratis',
     is_premium: Boolean(user.is_premium),
     premium_berakhir: user.premium_berakhir || null,
-    google_linked: Boolean(user.google_linked || apiSession.google_linked),
-    avatar_url: user.avatar_url || apiSession.avatar_url || null,
-    has_password: user.has_password !== undefined ? Boolean(user.has_password) : true,
     masuk: apiSession.masuk || new Date().toISOString(),
     kedaluwarsa: data.kedaluwarsa || null,
     id: user.id || null,
@@ -245,46 +242,6 @@ export function register(payload) {
   });
 }
 
-export function fetchAuthProviders() {
-  return request('/api/auth/providers', {
-    auth: false,
-    timeout: 10000,
-  });
-}
-
-export async function loginWithGoogle(credential) {
-  const data = await request('/api/auth/google', {
-    body: { credential },
-    auth: false,
-    timeout: 20000,
-  });
-
-  if (!saveLogin(data)) {
-    throw makeError(
-      'Penyimpanan browser diblokir sehingga sesi tidak dapat dibuat. '
-        + 'Aktifkan cookie/site data lalu coba lagi.',
-    );
-  }
-
-  return data;
-}
-
-export function verifyGoogleForReset(credential) {
-  return request('/api/auth/forgot-password/google-verify', {
-    body: { credential },
-    auth: false,
-    timeout: 20000,
-  });
-}
-
-export function resetPasswordWithToken(resetToken, newPassword) {
-  return request('/api/auth/forgot-password/reset', {
-    body: { reset_token: resetToken, new_password: newPassword },
-    auth: false,
-    timeout: 20000,
-  });
-}
-
 export function health() {
   return request('/api/health', { auth: false });
 }
@@ -301,9 +258,6 @@ export function updateSessionUser(user) {
     paket: user.paket !== undefined ? user.paket : (current.paket || 'Gratis'),
     is_premium: user.is_premium !== undefined ? Boolean(user.is_premium) : Boolean(current.is_premium),
     premium_berakhir: user.premium_berakhir !== undefined ? user.premium_berakhir : (current.premium_berakhir || null),
-    google_linked: user.google_linked !== undefined ? Boolean(user.google_linked) : Boolean(current.google_linked),
-    avatar_url: user.avatar_url !== undefined ? user.avatar_url : (current.avatar_url || null),
-    has_password: user.has_password !== undefined ? Boolean(user.has_password) : (current.has_password ?? true),
     id: user.id || current.id || null,
   };
   if (next.peran === 'Administrator') writeJson(ADMIN_SESSION_KEY, next);

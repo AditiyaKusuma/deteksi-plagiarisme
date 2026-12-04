@@ -114,11 +114,6 @@ function loadConfig(overrides = {}) {
   const AUTH_SECRET = AUTH_SECRET_RAW || crypto.randomBytes(32).toString('hex');
   const AUTH_SECRET_DARI_ENV = AUTH_SECRET_RAW.length > 0;
   const AUTH_TTL_MS = Math.min(Math.max(Number(env.AUTH_TTL_JAM) || 12, 1), 168) * 3600 * 1000;
-  const GOOGLE_CLIENT_ID = String(env.GOOGLE_CLIENT_ID || env.VITE_GOOGLE_CLIENT_ID || '')
-    .trim()
-    .replace(/^['"]+|['"]+$/g, '')
-    .trim();
-  const PASSWORD_RESET_TTL_MS = Math.min(Math.max(Number(env.PASSWORD_RESET_TTL_MENIT) || 10, 2), 60) * 60 * 1000;
 
   // Rate limiting (dapat disesuaikan via env)
   const RATE_LIMIT_DISABLED   = String(env.RATE_LIMIT_DISABLED || 'false').trim().toLowerCase() === 'true';
@@ -185,8 +180,6 @@ function loadConfig(overrides = {}) {
     AUTH_SECRET,
     AUTH_SECRET_DARI_ENV,
     AUTH_TTL_MS,
-    GOOGLE_CLIENT_ID,
-    PASSWORD_RESET_TTL_MS,
     RATE_LIMIT_DISABLED,
     RATE_LIMIT_WINDOW_MS,
     RATE_LIMIT_AUTH_MAX,

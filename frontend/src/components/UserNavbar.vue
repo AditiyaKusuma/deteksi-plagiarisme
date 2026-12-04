@@ -31,7 +31,6 @@ const menuItemClass =
 
 const nama = computed(() => auth.session?.nama || 'Pengguna');
 const email = computed(() => auth.session?.email || '');
-const avatarUrl = computed(() => auth.session?.avatar_url || null);
 const avatar = computed(() => initials(nama.value));
 
 const navItems = [
@@ -112,17 +111,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick));
               aria-haspopup="menu"
               @click.stop="userOpen = !userOpen"
             >
-              <img
-                v-if="avatarUrl"
-                :src="avatarUrl"
-                :alt="nama"
-                referrerpolicy="no-referrer"
-                class="h-8 w-8 rounded-full object-cover ring-1 ring-slate-200"
-              />
-              <span
-                v-else
-                class="grid h-8 w-8 place-items-center rounded-full bg-brand-600 text-xs font-bold text-white"
-              >
+              <span class="grid h-8 w-8 place-items-center rounded-full bg-brand-600 text-xs font-bold text-white">
                 {{ avatar }}
               </span>
               <span class="hidden max-w-[10rem] truncate text-sm font-semibold text-slate-700 sm:block">

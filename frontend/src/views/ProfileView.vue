@@ -1,7 +1,6 @@
 <script setup>
 import { onMounted, ref } from 'vue';
 import {
-  CheckCircle2,
   Crown,
   Eye,
   EyeOff,
@@ -100,9 +99,8 @@ async function submitPassword() {
   if (passSaving.value) return;
   passAlert.value = null;
 
-  const hasPass = user.value?.has_password !== false;
   passErrors.value = {
-    current: !hasPass || passForm.value.current ? '' : 'Password saat ini wajib diisi.',
+    current: passForm.value.current ? '' : 'Password saat ini wajib diisi.',
     next: passForm.value.next.length >= 8 ? '' : 'Password baru minimal 8 karakter.',
     confirm: passForm.value.confirm === passForm.value.next ? '' : 'Konfirmasi password tidak cocok.',
   };
@@ -111,10 +109,10 @@ async function submitPassword() {
 
   passSaving.value = true;
   try {
-    const payload = { new_password: passForm.value.next };
-    if (hasPass) payload.current_password = passForm.value.current;
-
-    const res = await updatePassword(payload);
+    const res = await updatePassword({
+      current_password: passForm.value.current,
+      new_password: passForm.value.next,
+    });
     if (res?.token) setSessionToken(res.token);
     if (res?.user) {
       user.value = res.user;
@@ -123,13 +121,13 @@ async function submitPassword() {
     passForm.value = { current: '', next: '', confirm: '' };
     passAlert.value = {
       variant: 'success',
-      title: hasPass ? 'Password diperbarui' : 'Password berhasil dibuat',
+      title: 'Password diperbarui',
       message: res?.message || 'Password barumu sudah aktif dan sesi diperbarui.',
     };
   } catch (err) {
     passAlert.value = {
       variant: 'danger',
-      title: hasPass ? 'Gagal mengganti password' : 'Gagal membuat password',
+      title: 'Gagal mengganti password',
       message: errorMessage(err),
     };
   } finally {
@@ -157,14 +155,7 @@ onMounted(loadProfile);
       <section class="card p-5 sm:p-6 lg:col-span-12">
         <div class="flex flex-wrap items-center justify-between gap-4">
           <div class="flex items-center gap-3.5">
-            <img
-              v-if="user?.avatar_url"
-              :src="user.avatar_url"
-              :alt="user?.nama || 'Pengguna'"
-              referrerpolicy="no-referrer"
-              class="h-12 w-12 rounded-2xl object-cover ring-1 ring-slate-200"
-            />
-            <span v-else class="grid h-12 w-12 place-items-center rounded-2xl bg-brand-600 text-white">
+            <span class="grid h-12 w-12 place-items-center rounded-2xl bg-brand-600 text-white">
               <UserRound class="h-6 w-6" />
             </span>
             <div>
@@ -178,10 +169,6 @@ onMounted(loadProfile);
 
           <div class="flex flex-wrap items-center gap-2">
             <span :class="badge('blue')">{{ user?.peran || 'Mahasiswa' }}</span>
-            <span v-if="user?.google_linked" :class="badge('emerald')">
-              <CheckCircle2 class="h-3.5 w-3.5" />
-              Terhubung Google
-            </span>
             <span :class="badge(user?.is_premium ? 'amber' : 'slate')">
               <Crown v-if="user?.is_premium" class="h-3.5 w-3.5" />
               {{ user?.is_premium ? 'Premium' : 'Gratis' }}
@@ -278,16 +265,8 @@ onMounted(loadProfile);
             <KeyRound class="h-5 w-5" />
           </span>
           <div>
-            <h2 class="text-sm font-bold text-slate-900">
-              {{ user?.has_password === false ? 'Buat Password Manual' : 'Ganti Password' }}
-            </h2>
-            <p class="text-xs text-slate-500">
-              {{
-                user?.has_password === false
-                  ? 'Akunmu terdaftar via Google. Buat password opsional jika ingin masuk manual dengan email.'
-                  : 'Minimal 8 karakter; sesi lama otomatis dicabut.'
-              }}
-            </p>
+            <h2 class="text-sm font-bold text-slate-900">Ganti Password</h2>
+            <p class="text-xs text-slate-500">Minimal 8 karakter; sesi lama otomatis dicabut.</p>
           </div>
         </div>
 
@@ -302,7 +281,7 @@ onMounted(loadProfile);
         />
 
         <form class="mt-5 space-y-4" @submit.prevent="submitPassword">
-          <div v-if="user?.has_password !== false">
+          <div>
             <label for="pass-current" class="field-label">Password Saat Ini</label>
             <div class="relative">
               <input
@@ -378,7 +357,7 @@ onMounted(loadProfile);
           <button type="submit" :class="btn('secondary', 'md', 'w-full')" :disabled="passSaving">
             <Loader2 v-if="passSaving" class="h-4 w-4 animate-spin" />
             <ShieldCheck v-else class="h-4 w-4" />
-            {{ user?.has_password === false ? 'Simpan Password' : 'Perbarui Password' }}
+            Perbarui Password
           </button>
         </form>
       </section>

@@ -1087,57 +1087,20 @@ describe('Deteksi Kemiripan Antar-Dokumen (Korpus Internal Hybrid)', () => {
   });
 });
 
-describe('Google Auth, Lupa Password via Google, & Pemisahan Login Admin', () => {
+describe('Pemisahan Login Admin & Mahasiswa', () => {
   let tmpDir;
   let server;
   let baseUrl;
   let cleanup;
 
-  const mockGoogleTokens = {
-    'token-google-baru': {
-      googleId: 'google-sub-1001',
-      email: 'mahasiswa.google@gmail.com',
-      nama: 'Budi Google',
-      avatarUrl: 'https://lh3.googleusercontent.com/a/budi',
-      emailVerified: true,
-    },
-    'token-google-manual': {
-      googleId: 'google-sub-1002',
-      email: 'manual.user@gmail.com',
-      nama: 'Manual User',
-      avatarUrl: 'https://lh3.googleusercontent.com/a/manual',
-      emailVerified: true,
-    },
-    'token-google-admin': {
-      googleId: 'google-sub-admin',
-      email: 'admin@example.com',
-      nama: 'Administrator Sistem',
-      avatarUrl: null,
-      emailVerified: true,
-    },
-    'token-google-unknown': {
-      googleId: 'google-sub-9999',
-      email: 'belum.terdaftar@gmail.com',
-      nama: 'Belum Terdaftar',
-      avatarUrl: null,
-      emailVerified: true,
-    },
-  };
-
   before(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-google-test-'));
-    const instance = createApp(
-      {
-        DATA_DIR: tmpDir,
-        LLM_FALLBACK_SIMULASI: 'true',
-        AUTH_SECRET: 'google-auth-test-secret-key',
-        GOOGLE_CLIENT_ID: '123456-test.apps.googleusercontent.com',
-        RATE_LIMIT_DISABLED: 'true',
-      },
-      {
-        googleVerifier: async (token) => mockGoogleTokens[token] || null,
-      },
-    );
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-role-sep-test-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      LLM_FALLBACK_SIMULASI: 'true',
+      AUTH_SECRET: 'role-separation-test-secret-key',
+      RATE_LIMIT_DISABLED: 'true',
+    });
     cleanup = instance.cleanup;
     const started = await startServer(instance.app);
     server = started.server;
@@ -1150,145 +1113,7 @@ describe('Google Auth, Lupa Password via Google, & Pemisahan Login Admin', () =>
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('GET /api/auth/providers mengembalikan konfigurasi Google client_id', async () => {
-    const res = await fetchJson(`${baseUrl}/api/auth/providers`);
-    assert.equal(res.status, 200);
-    assert.equal(res.json.google.enabled, true);
-    assert.equal(res.json.google.client_id, '123456-test.apps.googleusercontent.com');
-  });
-
-  it('Registrasi instan & login ulang dengan Google, serta buat password manual di profil', async () => {
-    // 1. Registrasi & masuk pertama kali lewat Google (201)
-    const reg = await fetchJson(`${baseUrl}/api/auth/google`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: 'token-google-baru' }),
-    });
-    assert.equal(reg.status, 201);
-    assert.equal(reg.json.is_new_user, true);
-    assert.equal(reg.json.user.email, 'mahasiswa.google@gmail.com');
-    assert.equal(reg.json.user.peran, 'Mahasiswa');
-    assert.equal(reg.json.user.google_linked, true);
-    assert.equal(reg.json.user.has_password, false);
-    assert.ok(reg.json.token);
-
-    // 2. Login manual sebelum punya password -> 401 dengan pesan informatif
-    const manualFail = await fetchJson(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'mahasiswa.google@gmail.com', password: 'password123', peran: 'Mahasiswa' }),
-    });
-    assert.equal(manualFail.status, 401);
-    assert.match(manualFail.json.message, /Google/i);
-
-    // 3. Buat password manual lewat PATCH /api/auth/password tanpa current_password
-    const setPass = await fetchJson(`${baseUrl}/api/auth/password`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${reg.json.token}`,
-      },
-      body: JSON.stringify({ new_password: 'passwordBaru123' }),
-    });
-    assert.equal(setPass.status, 200);
-    assert.equal(setPass.json.user.has_password, true);
-
-    // 4. Login ulang dengan Google -> 200 (bukan user baru)
-    const relogin = await fetchJson(`${baseUrl}/api/auth/google`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: 'token-google-baru' }),
-    });
-    assert.equal(relogin.status, 200);
-    assert.equal(relogin.json.is_new_user, false);
-
-    // 5. Login manual sekarang berhasil
-    const manualOk = await fetchJson(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'mahasiswa.google@gmail.com', password: 'passwordBaru123', peran: 'Mahasiswa' }),
-    });
-    assert.equal(manualOk.status, 200);
-  });
-
-  it('Lupa password via verifikasi Google: sukses reset, tolak replay & tolak reset token sebagai Bearer', async () => {
-    // Daftar akun manual terlebih dahulu dengan email Gmail
-    const regManual = await fetchJson(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        nama: 'Manual User',
-        email: 'manual.user@gmail.com',
-        password: 'passwordLama123',
-      }),
-    });
-    assert.equal(regManual.status, 201);
-
-    // Email belum terdaftar -> 404
-    const notFound = await fetchJson(`${baseUrl}/api/auth/forgot-password/google-verify`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: 'token-google-unknown' }),
-    });
-    assert.equal(notFound.status, 404);
-
-    // Verifikasi Google untuk akun yang sudah ada -> 200 + reset_token
-    const verified = await fetchJson(`${baseUrl}/api/auth/forgot-password/google-verify`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: 'token-google-manual' }),
-    });
-    assert.equal(verified.status, 200);
-    assert.ok(verified.json.reset_token);
-    assert.equal(verified.json.user.email, 'manual.user@gmail.com');
-
-    // Reset token TIDAK boleh bisa dipakai untuk mengakses endpoint terproteksi /api/auth/me
-    const misuse = await fetchJson(`${baseUrl}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${verified.json.reset_token}` },
-    });
-    assert.equal(misuse.status, 401);
-
-    // Reset password sukses
-    const resetOk = await fetchJson(`${baseUrl}/api/auth/forgot-password/reset`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        reset_token: verified.json.reset_token,
-        new_password: 'passwordResetBaru99',
-      }),
-    });
-    assert.equal(resetOk.status, 200);
-    assert.equal(resetOk.json.email, 'manual.user@gmail.com');
-
-    // Replay reset token yang sama -> 401
-    const replay = await fetchJson(`${baseUrl}/api/auth/forgot-password/reset`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        reset_token: verified.json.reset_token,
-        new_password: 'passwordLain99',
-      }),
-    });
-    assert.equal(replay.status, 401);
-
-    // Password lama sudah ditolak, password baru berhasil
-    const oldLogin = await fetchJson(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'manual.user@gmail.com', password: 'passwordLama123', peran: 'Mahasiswa' }),
-    });
-    assert.equal(oldLogin.status, 401);
-
-    const newLogin = await fetchJson(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'manual.user@gmail.com', password: 'passwordResetBaru99', peran: 'Mahasiswa' }),
-    });
-    assert.equal(newLogin.status, 200);
-    assert.equal(newLogin.json.user.google_linked, true);
-  });
-
-  it('Pemisahan admin: Administrator ditolak login di halaman Mahasiswa, Google login, dan lupa password Google', async () => {
+  it('Administrator ditolak masuk lewat halaman Mahasiswa dan Mahasiswa ditolak lewat halaman Admin', async () => {
     const adminOnUserLogin = await fetchJson(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1296,26 +1121,11 @@ describe('Google Auth, Lupa Password via Google, & Pemisahan Login Admin', () =>
     });
     assert.equal(adminOnUserLogin.status, 403);
 
-    const adminOnGoogle = await fetchJson(`${baseUrl}/api/auth/google`, {
+    const userOnAdminLogin = await fetchJson(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: 'token-google-admin' }),
+      body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123', peran: 'Administrator' }),
     });
-    assert.equal(adminOnGoogle.status, 403);
-
-    const adminOnForgot = await fetchJson(`${baseUrl}/api/auth/forgot-password/google-verify`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: 'token-google-admin' }),
-    });
-    assert.equal(adminOnForgot.status, 403);
-
-    // Token Google tidak valid -> 401
-    const invalidToken = await fetchJson(`${baseUrl}/api/auth/google`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: 'token-palsu' }),
-    });
-    assert.equal(invalidToken.status, 401);
+    assert.equal(userOnAdminLogin.status, 403);
   });
 });

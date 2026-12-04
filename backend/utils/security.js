@@ -111,48 +111,6 @@ function createTokenService(config) {
     try {
       const payload = JSON.parse(dariBase64Url(bagian[0]).toString('utf8'));
       if (!payload || typeof payload !== 'object') return null;
-      if (payload.purpose && payload.purpose !== 'session') return null;
-      if (!Number(payload.exp) || Number(payload.exp) < Date.now()) return null;
-      return payload;
-    } catch {
-      return null;
-    }
-  }
-
-  function buatTokenResetPassword(user) {
-    const sekarang = Date.now();
-    const ttlMs = config.PASSWORD_RESET_TTL_MS || 10 * 60 * 1000;
-    const payload = {
-      purpose: 'password_reset',
-      jti: crypto.randomBytes(12).toString('hex'),
-      sub: user.id,
-      email: user.email,
-      iat: sekarang,
-      exp: sekarang + ttlMs,
-    };
-    const payloadBase64Url = keBase64Url(Buffer.from(JSON.stringify(payload), 'utf8'));
-    return {
-      token: `${payloadBase64Url}.${tandaTanganSesi(payloadBase64Url)}`,
-      payload,
-    };
-  }
-
-  function bacaTokenResetPassword(token) {
-    const bagian = String(token || '').trim().split('.');
-    if (bagian.length !== 2 || !bagian[0] || !bagian[1]) return null;
-
-    const diharapkan = Buffer.from(tandaTanganSesi(bagian[0]));
-    const diterima = Buffer.from(bagian[1]);
-    if (diharapkan.length !== diterima.length
-        || !crypto.timingSafeEqual(diharapkan, diterima)) {
-      return null;
-    }
-
-    try {
-      const payload = JSON.parse(dariBase64Url(bagian[0]).toString('utf8'));
-      if (!payload || typeof payload !== 'object') return null;
-      if (payload.purpose !== 'password_reset') return null;
-      if (!payload.sub || !payload.email) return null;
       if (!Number(payload.exp) || Number(payload.exp) < Date.now()) return null;
       return payload;
     } catch {
@@ -163,8 +121,6 @@ function createTokenService(config) {
   return {
     buatTokenSesi,
     bacaTokenSesi,
-    buatTokenResetPassword,
-    bacaTokenResetPassword,
   };
 }
 

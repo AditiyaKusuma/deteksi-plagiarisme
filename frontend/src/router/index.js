@@ -60,18 +60,6 @@ const routes = [
     meta: { title: 'Masuk Admin', guestOnly: 'Administrator' },
   },
   {
-    path: '/reset-password',
-    name: 'reset-password',
-    component: () => import('@/views/ResetPasswordView.vue'),
-    meta: { title: 'Reset Password' },
-  },
-  {
-    path: '/verifikasi-email',
-    name: 'verify-email',
-    component: () => import('@/views/VerifyEmailView.vue'),
-    meta: { title: 'Verifikasi Email' },
-  },
-  {
     path: '/admin',
     component: AdminLayout,
     meta: { requiresAuth: true, role: 'Administrator' },

@@ -33,7 +33,6 @@ describe('auth store (HttpOnly cookie session) & router guards', () => {
           peran: 'Mahasiswa',
           paket: 'Gratis',
           is_premium: false,
-          email_verified: true,
         },
       }),
     );
@@ -88,9 +87,9 @@ describe('auth store (HttpOnly cookie session) & router guards', () => {
     expect(router.currentRoute.value.path).toBe('/login');
     expect(router.currentRoute.value.query.redirect).toBe('/upload');
 
-    // 2) Rute publik /reset-password tetap dapat diakses oleh tamu
-    await router.push('/reset-password?token=abc123');
-    expect(router.currentRoute.value.path).toBe('/reset-password');
+    // 2) Rute publik /langganan tetap dapat diakses oleh tamu
+    await router.push('/langganan');
+    expect(router.currentRoute.value.path).toBe('/langganan');
 
     // 3) Mahasiswa yang sudah login dialihkan ke /login-admin saat membuka /admin/paket
     const authStore = await import('@/stores/auth');

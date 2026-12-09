@@ -162,16 +162,7 @@ function loadConfig(overrides = {}) {
   const AUTH_TTL_MS = Math.min(Math.max(Number(env.AUTH_TTL_JAM) || 12, 1), 168) * 3600 * 1000;
   const APP_PUBLIC_URL = String(env.APP_PUBLIC_URL || `http://localhost:${PORT}`).trim().replace(/\/+$/, '');
 
-  // Verifikasi email, reset password, mailer opsional, dan hardening akun seed
-  const EMAIL_VERIFICATION_REQUIRED =
-    String(env.EMAIL_VERIFICATION_REQUIRED || 'false').trim().toLowerCase() === 'true';
-  const PASSWORD_RESET_TTL_MIN = Math.min(Math.max(Number(env.PASSWORD_RESET_TTL_MIN) || 30, 5), 120);
-  const EMAIL_VERIFY_TTL_HOURS = Math.min(Math.max(Number(env.EMAIL_VERIFY_TTL_HOURS) || 24, 1), 168);
-  const MAIL_WEBHOOK_URL    = String(env.MAIL_WEBHOOK_URL || '').trim();
-  const MAIL_WEBHOOK_SECRET = String(env.MAIL_WEBHOOK_SECRET || '').trim();
-  const MAIL_FROM           = String(env.MAIL_FROM || 'no-reply@deteksi-plagiarisme.local').trim();
-  const RESEND_API_KEY      = String(env.RESEND_API_KEY || '').trim();
-
+  // Hardening seed akun bawaan
   const SEED_ADMIN_EMAIL = String(env.SEED_ADMIN_EMAIL || 'admin@example.com').trim().toLowerCase();
   const SEED_ADMIN_PASSWORD = String(env.SEED_ADMIN_PASSWORD || 'admin123');
   const SEED_DEMO_USERS = env.SEED_DEMO_USERS !== undefined && String(env.SEED_DEMO_USERS).trim() !== ''
@@ -257,13 +248,6 @@ function loadConfig(overrides = {}) {
     AUTH_SECRET_DARI_ENV,
     AUTH_TTL_MS,
     APP_PUBLIC_URL,
-    EMAIL_VERIFICATION_REQUIRED,
-    PASSWORD_RESET_TTL_MIN,
-    EMAIL_VERIFY_TTL_HOURS,
-    MAIL_WEBHOOK_URL,
-    MAIL_WEBHOOK_SECRET,
-    MAIL_FROM,
-    RESEND_API_KEY,
     SEED_ADMIN_EMAIL,
     SEED_ADMIN_PASSWORD,
     SEED_DEMO_USERS,

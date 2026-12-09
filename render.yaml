@@ -20,8 +20,6 @@ services:
         value: "12"
       - key: APP_PUBLIC_URL
         sync: false
-      - key: EMAIL_VERIFICATION_REQUIRED
-        value: "false"
       - key: SEED_ADMIN_EMAIL
         value: admin@example.com
       - key: SEED_ADMIN_PASSWORD

@@ -1659,20 +1659,14 @@ describe('Upload Asinkron (/api/upload/async & /api/jobs/:id), Server-Side Pagin
   });
 });
 
-describe('Keamanan Autentikasi (Forgot/Reset Password, Verifikasi Email, CSP, HttpOnly Cookie & Hardening Seed)', () => {
-  it('Alur forgot-password -> reset-password (anti enumerasi, token sekali pakai, kedaluwarsa, cabut sesi lama) + header CSP', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-reset-test-'));
-    const sentEmails = [];
-    const instance = createApp(
-      {
-        DATA_DIR: tmpDir,
-        AUTH_SECRET: 'reset-password-test-secret',
-        RATE_LIMIT_DISABLED: 'true',
-      },
-      {
-        onEmailSent: (msg) => sentEmails.push(msg),
-      },
-    );
+describe('Keamanan Autentikasi (CSP, Ganti Password + Cabut Sesi Lama, HttpOnly Cookie & Hardening Seed)', () => {
+  it('Header Content-Security-Policy aktif, ganti password mencabut seluruh sesi lama, dan endpoint email/reset tidak tersedia (404)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-sec-auth-test-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      AUTH_SECRET: 'sec-auth-test-secret',
+      RATE_LIMIT_DISABLED: 'true',
+    });
     const started = await startServer(instance.app);
 
     try {
@@ -1684,194 +1678,77 @@ describe('Keamanan Autentikasi (Forgot/Reset Password, Verifikasi Email, CSP, Ht
       assert.ok(csp.includes("frame-ancestors 'none'"));
       assert.ok(csp.includes('https://app.sandbox.midtrans.com'));
 
-      // 2. Daftar & login pengguna untuk memperoleh token sesi lama (Bearer + HttpOnly cookie)
+      // 2. Endpoint lupa password & verifikasi email sudah dihapus (404)
+      for (const route of [
+        '/api/auth/forgot-password',
+        '/api/auth/reset-password',
+        '/api/auth/verify-email',
+        '/api/auth/resend-verification',
+      ]) {
+        const gone = await fetchJson(`${started.baseUrl}${route}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'aditiya@example.com', token: 'abc' }),
+        });
+        assert.equal(gone.status, 404);
+      }
+
+      // 3. Daftar & login pada 2 perangkat berbeda (Bearer + HttpOnly cookie)
       await fetchJson(`${started.baseUrl}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          nama: 'Mahasiswa Reset',
-          email: 'reset.mhs@example.com',
+          nama: 'Mahasiswa Ganti Sandi',
+          email: 'ganti.sandi@example.com',
           password: 'passwordLama123',
         }),
       });
-      const loginAwal = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+      const sesi1 = await fetchJson(`${started.baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'reset.mhs@example.com', password: 'passwordLama123' }),
+        body: JSON.stringify({ email: 'ganti.sandi@example.com', password: 'passwordLama123' }),
       });
-      assert.equal(loginAwal.status, 200);
-      const oldToken = loginAwal.json.token;
-      const oldCookie = (loginAwal.headers.get('set-cookie') || '').split(';')[0];
-      assert.match(oldCookie, /^ippl_session=/);
-
-      // 3. Forgot password untuk email TIDAK terdaftar -> tetap 200 generik, tidak kirim email, tidak bocorkan token
-      const forgotUnknown = await fetchJson(`${started.baseUrl}/api/auth/forgot-password`, {
+      const sesi2 = await fetchJson(`${started.baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'tidak.ada@example.com' }),
+        body: JSON.stringify({ email: 'ganti.sandi@example.com', password: 'passwordLama123' }),
       });
-      assert.equal(forgotUnknown.status, 200);
-      assert.equal(forgotUnknown.json.token, undefined);
-      assert.equal(sentEmails.length, 0);
+      assert.equal(sesi1.status, 200);
+      assert.equal(sesi2.status, 200);
+      const tokenLama1 = sesi1.json.token;
+      const cookieLama2 = (sesi2.headers.get('set-cookie') || '').split(';')[0];
+      assert.match(cookieLama2, /^ippl_session=/);
 
-      // 4. Forgot password untuk email valid -> 200 generik (tanpa token di respons HTTP), email terkirim via mailer
-      const forgotValid = await fetchJson(`${started.baseUrl}/api/auth/forgot-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'reset.mhs@example.com' }),
-      });
-      assert.equal(forgotValid.status, 200);
-      assert.equal(forgotValid.json.token, undefined);
-      assert.equal(sentEmails.length, 1);
-      const resetToken = sentEmails[0].meta.token;
-      assert.ok(resetToken && resetToken.length >= 20);
-
-      // 5. Reset password dengan token valid -> 200
-      const resetOk = await fetchJson(`${started.baseUrl}/api/auth/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: resetToken, new_password: 'passwordBaru456!' }),
-      });
-      assert.equal(resetOk.status, 200);
-
-      // 6. Token sesi lama (Bearer maupun HttpOnly cookie) langsung hangus (401)
-      const oldBearerCheck = await fetchJson(`${started.baseUrl}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${oldToken}` },
-      });
-      assert.equal(oldBearerCheck.status, 401);
-
-      const oldCookieCheck = await fetchJson(`${started.baseUrl}/api/auth/me`, {
-        headers: { Cookie: oldCookie },
-      });
-      assert.equal(oldCookieCheck.status, 401);
-
-      // 7. Token reset yang sama tidak bisa dipakai ulang -> 400 RESET_TOKEN_USED
-      const replay = await fetchJson(`${started.baseUrl}/api/auth/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: resetToken, new_password: 'passwordLain789!' }),
-      });
-      assert.equal(replay.status, 400);
-      assert.equal(replay.json.detail.code, 'RESET_TOKEN_USED');
-
-      // 8. Token reset kedaluwarsa ditolak -> 400 RESET_TOKEN_EXPIRED
-      const expiredRaw = 'token-kedaluwarsa-uji-12345';
-      const userObj = instance.db.findUserByEmail('reset.mhs@example.com');
-      instance.db.createPasswordResetToken({
-        id: 'RST-EXPIRED1',
-        user_id: userObj.id,
-        token_hash: crypto.createHash('sha256').update(expiredRaw).digest('hex'),
-        expires_at: new Date(Date.now() - 60_000).toISOString(),
-        created_at: new Date(Date.now() - 120_000).toISOString(),
-      });
-      const expiredRes = await fetchJson(`${started.baseUrl}/api/auth/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: expiredRaw, new_password: 'passwordLain789!' }),
-      });
-      assert.equal(expiredRes.status, 400);
-      assert.equal(expiredRes.json.detail.code, 'RESET_TOKEN_EXPIRED');
-
-      // 9. Login dengan password lama gagal (401), login dengan password baru sukses (200)
-      assert.equal((await fetchJson(`${started.baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'reset.mhs@example.com', password: 'passwordLama123' }),
-      })).status, 401);
-
-      const loginBaru = await fetchJson(`${started.baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'reset.mhs@example.com', password: 'passwordBaru456!' }),
-      });
-      assert.equal(loginBaru.status, 200);
-    } finally {
-      await stopServer(started.server);
-      instance.cleanup();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it('Verifikasi email saat EMAIL_VERIFICATION_REQUIRED=true memblokir login sebelum verifikasi dan sukses sesudahnya', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-verify-test-'));
-    const sentEmails = [];
-    const instance = createApp(
-      {
-        DATA_DIR: tmpDir,
-        AUTH_SECRET: 'email-verify-test-secret',
-        RATE_LIMIT_DISABLED: 'true',
-        EMAIL_VERIFICATION_REQUIRED: 'true',
-      },
-      {
-        onEmailSent: (msg) => sentEmails.push(msg),
-      },
-    );
-    const started = await startServer(instance.app);
-
-    try {
-      // 1. Registrasi menghasilkan akun belum terverifikasi & mengirim email verifikasi
-      const reg = await fetchJson(`${started.baseUrl}/api/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      // 4. Ganti password via PATCH /api/auth/password -> token & cookie dari sesi lain ikut hangus via token_valid_after
+      const ganti = await fetchJson(`${started.baseUrl}/api/auth/password`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenLama1}`,
+        },
         body: JSON.stringify({
-          nama: 'Mahasiswa Verifikasi',
-          email: 'verify.mhs@example.com',
-          password: 'password123',
+          current_password: 'passwordLama123',
+          new_password: 'passwordBaru456!',
         }),
       });
-      assert.equal(reg.status, 201);
-      assert.equal(reg.json.verification_required, true);
-      assert.equal(reg.json.user.email_verified, false);
-      assert.equal(sentEmails.length, 1);
+      assert.equal(ganti.status, 200);
+      const cookieBaru = (ganti.headers.get('set-cookie') || '').split(';')[0];
+      assert.match(cookieBaru, /^ippl_session=/);
 
-      // 2. Login sebelum verifikasi ditolak 403 EMAIL_NOT_VERIFIED
-      const blockedLogin = await fetchJson(`${started.baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'verify.mhs@example.com', password: 'password123' }),
-      });
-      assert.equal(blockedLogin.status, 403);
-      assert.equal(blockedLogin.json.detail.code, 'EMAIL_NOT_VERIFIED');
+      assert.equal((await fetchJson(`${started.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${tokenLama1}` },
+      })).status, 401);
 
-      // 3. Kirim ulang verifikasi menerbitkan token baru (token lama menjadi tidak berlaku)
-      const firstToken = sentEmails[0].meta.token;
-      const resend = await fetchJson(`${started.baseUrl}/api/auth/resend-verification`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'verify.mhs@example.com' }),
-      });
-      assert.equal(resend.status, 200);
-      assert.equal(sentEmails.length, 2);
-      const secondToken = sentEmails[1].meta.token;
+      assert.equal((await fetchJson(`${started.baseUrl}/api/auth/me`, {
+        headers: { Cookie: cookieLama2 },
+      })).status, 401);
 
-      const oldVerify = await fetchJson(`${started.baseUrl}/api/auth/verify-email`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: firstToken }),
+      // Sesi baru tetap aktif lewat HttpOnly cookie
+      const cekBaru = await fetchJson(`${started.baseUrl}/api/auth/me`, {
+        headers: { Cookie: cookieBaru },
       });
-      assert.equal(oldVerify.status, 400);
-
-      // 4. Verifikasi dengan token terbaru sukses -> login berhasil & set HttpOnly cookie
-      const okVerify = await fetchJson(`${started.baseUrl}/api/auth/verify-email`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: secondToken }),
-      });
-      assert.equal(okVerify.status, 200);
-      assert.equal(okVerify.json.user.email_verified, true);
-
-      const okLogin = await fetchJson(`${started.baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'verify.mhs@example.com', password: 'password123' }),
-      });
-      assert.equal(okLogin.status, 200);
-      const cookiePair = (okLogin.headers.get('set-cookie') || '').split(';')[0];
-      const meByCookie = await fetchJson(`${started.baseUrl}/api/auth/me`, {
-        headers: { Cookie: cookiePair },
-      });
-      assert.equal(meByCookie.status, 200);
-      assert.equal(meByCookie.json.user.email, 'verify.mhs@example.com');
+      assert.equal(cekBaru.status, 200);
+      assert.equal(cekBaru.json.user.email, 'ganti.sandi@example.com');
     } finally {
       await stopServer(started.server);
       instance.cleanup();

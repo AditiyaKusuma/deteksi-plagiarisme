@@ -17,7 +17,7 @@ API dengan **JSON mode / structured output**.
 - **Cek referensi akademik terbuka (Crossref / OpenAlex)** — pencocokan publikasi nyata (DOI, penulis, tahun, relevansi) secara *non-blocking* dengan timeout singkat sehingga tidak pernah menggagalkan analisis saat offline.
 - **Unggah & analisis asinkron real-time** — mendukung mode sinkron (`POST /api/upload`) maupun asinkron (`POST /api/upload/async` + polling `GET /api/jobs/:id`) dengan indikator progres tahap demi tahap di UI.
 - **Pratinjau teks ber-highlight, perbandingan side-by-side & ekspor** — tab pratinjau teks dokumen lengkap yang menandai segmen terindikasi secara aman (tanpa `v-html`), modal perbandingan kutipan *side-by-side*, tata letak cetak formal A4, serta ekspor **JSON** dan **CSV**.
-- **Autentikasi & keamanan akun** — daftar/masuk akun mahasiswa & Administrator dengan cookie `HttpOnly` (`ippl_session`) + dukungan `Bearer` HMAC-SHA256, hash kata sandi `scrypt`, alur **lupa & reset password** (mencabut seluruh sesi lama), **verifikasi email opsional**, serta hardening seed akun admin.
+- **Autentikasi & keamanan akun** — daftar/masuk akun mahasiswa & Administrator dengan cookie `HttpOnly` (`ippl_session`) + dukungan `Bearer` HMAC-SHA256, hash kata sandi `scrypt`, ganti kata sandi mandiri (`PATCH /api/auth/password` yang otomatis mencabut seluruh sesi lama), serta hardening seed akun admin.
 - **Riwayat pemeriksaan** — daftar/detail/hapus hasil dengan filter NIM, klasifikasi, pencarian `q`, rentang tanggal, serta paginasi langsung di SQLite.
 - **Panel Admin lengkap** — kelola pengguna, dokumen, riwayat, verifikasi pembayaran premium, **manajemen paket langganan & info rekening transfer manual**, konfigurasi penyedia AI (timeout 5–120 detik, ambang klasifikasi, batas ukuran), serta **Audit Log** otomatis seluruh aksi administratif.
 - **Langganan & Pembayaran Premium (Hybrid)** — paket Gratis (3× cek/bulan, maks. 50 MB), Premium Bulanan Rp25.000 (30 hari, unlimited, maks. 100 MB), dan Premium Semester Rp100.000 (180 hari, unlimited, maks. 100 MB); mendukung **Midtrans Snap (Sandbox/Production + webhook SHA-512 & sync status)**, **Transfer Manual + unggah bukti & verifikasi Admin**, serta auto-expire transaksi `pending` melewati batas waktu.
@@ -46,7 +46,7 @@ API dengan **JSON mode / structured output**.
 │  ├─ db/                 # Repository SQLite (node:sqlite) + migrasi JSON lama
 │  ├─ middlewares/        # Auth, upload multer, security headers, rate limiter, error handler
 │  ├─ services/           # Ekstraksi PDF/DOCX, konfigurasi AI, orkestrasi LLM, korpus, pembayaran,
-│  │                      # externalReferences.js (Crossref/OpenAlex), mailer.js (reset/verifikasi)
+│  │                      # externalReferences.js (Crossref/OpenAlex)
 │  ├─ routes/             # Endpoint /api/health, /auth, /upload, /jobs, /history, /results, /payments, /admin/*
 │  └─ utils/              # AppError, helpers, scrypt & HMAC token
 ├─ vite.config.mjs        # Konfigurasi Vite (root frontend/, output dist/, proxy /api)
@@ -65,7 +65,7 @@ API dengan **JSON mode / structured output**.
 │     ├─ lib/             # Klien API, format, highlight aman & ekspor CSV/JSON, kelas UI
 │     ├─ layouts/         # UserLayout, AdminLayout, AuthShell
 │     ├─ components/      # Navbar, stat card, modal, alert, similarity badge, dll.
-│     └─ views/           # Beranda, unggah, hasil, riwayat, login, reset/verifikasi, admin/*
+│     └─ views/           # Beranda, unggah, hasil, riwayat, login, profil, langganan, admin/*
 ├─ dist/                  # Hasil "npm run build" (disajikan server)
 ├─ data/                  # Runtime: ippl.db (SQLite) & uploads/
 ├─ tests/                 # Automated tests: whitebox.test.js, blackbox.test.js, api.test.js (node:test)
@@ -113,10 +113,7 @@ Variabel penting:
 | `LLM_FALLBACK_SIMULASI` | `true` = pakai data mock saat LLM gagal (demo tanpa kunci). |
 | `AUTH_SECRET` | Kunci penandatangan token sesi. Kosong = acak per proses (sesi hangus saat restart). |
 | `AUTH_TTL_JAM` | Masa berlaku token (1–168, bawaan `12`). |
-| `APP_PUBLIC_URL` | URL publik aplikasi untuk tautan reset password & verifikasi email (bawaan `http://localhost:3000`). |
-| `EMAIL_VERIFICATION_REQUIRED` | Wajibkan verifikasi email sebelum mahasiswa masuk (`false` bawaan, `true` aktif). |
-| `PASSWORD_RESET_TTL_MIN` / `EMAIL_VERIFY_TTL_HOURS` | Masa berlaku token reset password (`30` menit) dan token verifikasi email (`24` jam). |
-| `MAIL_WEBHOOK_URL` / `RESEND_API_KEY` / `MAIL_FROM` | Konfigurasi pengiriman email transaksional opsional (kosong = dicatat ke log console di mode dev). |
+| `APP_PUBLIC_URL` | URL publik aplikasi (bawaan `http://localhost:3000`). |
 | `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` | Kredensial akun Administrator awal saat tabel pengguna masih kosong (**wajib diganti di produksi**). |
 | `SEED_DEMO_USERS` | Buat akun mahasiswa demo (`aditiya@example.com`) otomatis saat seed awal (`false` direkomendasikan di produksi). |
 | `PORT` / `HOST` | Bawaan `3000` / `0.0.0.0`. |
@@ -197,7 +194,7 @@ Seluruh antarmuka berada di `frontend/src` sebagai komponen Single File
 Component (`.vue`) dengan vue-router (history mode) dan Tailwind CSS v4.
 
 - **Rute pengguna:** `/`, `/upload`, `/riwayat`, `/hasil/:id`, `/profil`, `/langganan`.
-- **Rute auth:** `/login` (masuk/daftar mahasiswa & lupa password), `/login-admin`, `/reset-password`, `/verifikasi-email`.
+- **Rute auth:** `/login` (masuk/daftar mahasiswa), `/login-admin`.
 - **Rute admin:** `/admin/pengguna`, `/admin/dokumen`, `/admin/riwayat`, `/admin/pembayaran`, `/admin/paket`, `/admin/ai`, `/admin/audit-log`.
 - **Guard rute:** halaman pengguna memerlukan sesi; halaman admin memerlukan
   peran `Administrator`; akun yang sudah masuk diarahkan menjauh dari halaman login.
@@ -238,10 +235,6 @@ npm run preview   # pratinjau hasil build
 | GET | `/api/auth/me` | Baca profil akun yang sedang masuk (termasuk `default_password_warning`). |
 | PATCH | `/api/auth/profile` | Ubah nama & NIM akun sendiri. |
 | PATCH | `/api/auth/password` | Ganti kata sandi akun sendiri (cabut token lama). |
-| POST | `/api/auth/forgot-password` | Minta tautan/token reset password sekali pakai (respons generik anti-enumerasi). |
-| POST | `/api/auth/reset-password` | Atur ulang kata sandi menggunakan token reset dan cabut seluruh sesi lama. |
-| POST | `/api/auth/verify-email` | Konfirmasi token verifikasi email akun baru. |
-| POST | `/api/auth/resend-verification` | Kirim ulang token verifikasi email untuk akun yang belum terverifikasi. |
 | GET | `/api/plans` | Daftar paket Gratis & Premium beserta konfigurasi metode bayar. |
 | GET | `/api/subscription/me` | Status langganan aktif, sisa kuota bulanan, dan batas ukuran berkas. |
 | POST | `/api/payments/checkout` | Buat transaksi pembayaran Premium (`midtrans` atau `manual`). |

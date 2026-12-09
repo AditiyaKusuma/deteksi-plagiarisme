@@ -19,7 +19,6 @@ const { createAiConfigService } = require('./services/aiConfig');
 const { createLlmService } = require('./services/llm');
 const { createCorpusSimilarityService } = require('./services/corpusSimilarity');
 const { createExternalReferencesService } = require('./services/externalReferences');
-const { createMailerService } = require('./services/mailer');
 const { createPaymentService } = require('./services/payment');
 const { createApiRouter } = require('./routes');
 
@@ -43,7 +42,7 @@ const EKSTENSI_ASET = /\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2
  * Factory aplikasi Express modular. Memungkinkan instansiasi terisolasi untuk
  * produksi (server.js) maupun automated test (tests/*.test.js).
  */
-function createApp(configOverrides = {}, serviceOverrides = {}) {
+function createApp(configOverrides = {}) {
   const config = loadConfig(configOverrides);
   const db = createDatabase(config);
   const tokenService = createTokenService(config);
@@ -54,10 +53,6 @@ function createApp(configOverrides = {}, serviceOverrides = {}) {
   const llmService = createLlmService({ config, aiConfigService, extractorService });
   const corpusSimilarityService = createCorpusSimilarityService({ db });
   const externalReferencesService = createExternalReferencesService({ config });
-  const mailerService = serviceOverrides.mailerService || createMailerService({
-    config,
-    onSend: serviceOverrides.onEmailSent || null,
-  });
   const paymentService = createPaymentService({ config, db, aiConfigService });
 
   const apiLimiter = createRateLimiter({
@@ -137,7 +132,6 @@ function createApp(configOverrides = {}, serviceOverrides = {}) {
     llmService,
     corpusSimilarityService,
     externalReferencesService,
-    mailerService,
     paymentService,
   });
 
@@ -195,7 +189,6 @@ function createApp(configOverrides = {}, serviceOverrides = {}) {
     db,
     aiConfigService,
     externalReferencesService,
-    mailerService,
     paymentService,
     cleanup,
   };
@@ -206,7 +199,6 @@ function createApp(configOverrides = {}, serviceOverrides = {}) {
     db,
     aiConfigService,
     externalReferencesService,
-    mailerService,
     paymentService,
     cleanup,
   };

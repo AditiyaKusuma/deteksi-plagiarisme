@@ -428,31 +428,10 @@ function createDatabase(config) {
   const stmtUpdateUserPassword = db.prepare(
     'UPDATE pengguna SET password_hash = ?, token_valid_after = ? WHERE id = ?',
   );
-  const stmtSetUserEmailVerified = db.prepare('UPDATE pengguna SET email_verified = ? WHERE id = ?');
   const stmtUpdateUserStatus = db.prepare('UPDATE pengguna SET status = ? WHERE id = ?');
   const stmtUpdateUserRole = db.prepare('UPDATE pengguna SET peran = ? WHERE id = ?');
   const stmtUpdateUserSubscription = db.prepare(
     'UPDATE pengguna SET paket = ?, premium_berakhir = ? WHERE id = ?',
-  );
-
-  const stmtInsertPasswordReset = db.prepare(`
-    INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
-    VALUES (?, ?, ?, ?, NULL, ?)
-  `);
-  const stmtFindPasswordResetByHash = db.prepare('SELECT * FROM password_reset_tokens WHERE token_hash = ?');
-  const stmtMarkPasswordResetUsed = db.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE id = ?');
-  const stmtInvalidateUserPasswordResets = db.prepare(
-    'UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL',
-  );
-
-  const stmtInsertEmailVerify = db.prepare(`
-    INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
-    VALUES (?, ?, ?, ?, NULL, ?)
-  `);
-  const stmtFindEmailVerifyByHash = db.prepare('SELECT * FROM email_verification_tokens WHERE token_hash = ?');
-  const stmtMarkEmailVerifyUsed = db.prepare('UPDATE email_verification_tokens SET used_at = ? WHERE id = ?');
-  const stmtInvalidateUserEmailVerifies = db.prepare(
-    'UPDATE email_verification_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL',
   );
 
   const stmtInsertPlanIgnore = db.prepare(`
@@ -1119,47 +1098,6 @@ function createDatabase(config) {
       : Math.max(Date.now(), Number(existing?.token_valid_after) || 0) + 1;
     stmtUpdateUserPassword.run(passwordHash, validAfter, id);
     return findUserById(id);
-  }
-
-  function setUserEmailVerified(id, verified = true) {
-    stmtSetUserEmailVerified.run(verified ? 1 : 0, id);
-    return findUserById(id);
-  }
-
-  function createPasswordResetToken({ id, user_id, token_hash, expires_at, created_at }) {
-    const now = created_at || new Date().toISOString();
-    withTransaction(() => {
-      stmtInvalidateUserPasswordResets.run(now, String(user_id));
-      stmtInsertPasswordReset.run(id, String(user_id), token_hash, expires_at, now);
-    });
-    return findPasswordResetTokenByHash(token_hash);
-  }
-
-  function findPasswordResetTokenByHash(tokenHash) {
-    if (!tokenHash) return null;
-    return stmtFindPasswordResetByHash.get(String(tokenHash)) || null;
-  }
-
-  function markPasswordResetTokenUsed(id, usedAt = new Date().toISOString()) {
-    stmtMarkPasswordResetUsed.run(usedAt, id);
-  }
-
-  function createEmailVerificationToken({ id, user_id, token_hash, expires_at, created_at }) {
-    const now = created_at || new Date().toISOString();
-    withTransaction(() => {
-      stmtInvalidateUserEmailVerifies.run(now, String(user_id));
-      stmtInsertEmailVerify.run(id, String(user_id), token_hash, expires_at, now);
-    });
-    return findEmailVerificationTokenByHash(token_hash);
-  }
-
-  function findEmailVerificationTokenByHash(tokenHash) {
-    if (!tokenHash) return null;
-    return stmtFindEmailVerifyByHash.get(String(tokenHash)) || null;
-  }
-
-  function markEmailVerificationTokenUsed(id, usedAt = new Date().toISOString()) {
-    stmtMarkEmailVerifyUsed.run(usedAt, id);
   }
 
   function updateUserStatus(id, status) {
@@ -2121,13 +2059,6 @@ function createDatabase(config) {
     updateLastLogin,
     updateUserProfile,
     updateUserPassword,
-    setUserEmailVerified,
-    createPasswordResetToken,
-    findPasswordResetTokenByHash,
-    markPasswordResetTokenUsed,
-    createEmailVerificationToken,
-    findEmailVerificationTokenByHash,
-    markEmailVerificationTokenUsed,
     updateUserStatus,
     updateUserRole,
     updateUserSubscription,

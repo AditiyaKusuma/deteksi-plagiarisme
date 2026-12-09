@@ -17,7 +17,7 @@ import {
 import AuthShell from '@/layouts/AuthShell.vue';
 import UiAlert from '@/components/UiAlert.vue';
 import { loginAccount, registerAccount } from '@/stores/auth';
-import { errorMessage, forgotPassword, resendVerification } from '@/lib/api';
+import { errorMessage } from '@/lib/api';
 import { safeRedirect } from '@/lib/format';
 import { btn, inputClass } from '@/lib/ui';
 
@@ -28,23 +28,18 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const DEMO = import.meta.env.DEV ? { email: 'aditiya@example.com', password: 'aditiya123' } : null;
 
 function resolveInitialTab(rawTab) {
-  if (rawTab === 'daftar') return 'daftar';
-  if (rawTab === 'lupa') return 'lupa';
-  return 'masuk';
+  return rawTab === 'daftar' ? 'daftar' : 'masuk';
 }
 
 const tab = ref(resolveInitialTab(route.query.tab));
 
 const loginForm = ref({ email: '', password: '' });
 const registerForm = ref({ nama: '', nim: '', email: '', password: '', password2: '' });
-const forgotForm = ref({ email: '' });
 
 const loginErrors = ref({ email: '', password: '' });
 const registerErrors = ref({ nama: '', nim: '', email: '', password: '', password2: '' });
-const forgotError = ref('');
 const loginTouched = ref(false);
 const registerTouched = ref(false);
-const forgotTouched = ref(false);
 
 const showLoginPassword = ref(false);
 const showRegisterPassword = ref(false);
@@ -52,15 +47,12 @@ const showRegisterConfirm = ref(false);
 
 const loginLoading = ref(false);
 const registerLoading = ref(false);
-const forgotLoading = ref(false);
-const resendLoading = ref(false);
-const unverifiedEmail = ref('');
 const alert = ref(null);
 
 const emailInput = ref(null);
 const loginPasswordInput = ref(null);
 
-const submitting = computed(() => loginLoading.value || registerLoading.value || forgotLoading.value);
+const submitting = computed(() => loginLoading.value || registerLoading.value);
 
 function setAlert(variant, title, message) {
   alert.value = { variant, title, message };
@@ -69,8 +61,6 @@ function setAlert(variant, title, message) {
 function clearFormErrors() {
   loginErrors.value = { email: '', password: '' };
   registerErrors.value = { nama: '', nim: '', email: '', password: '', password2: '' };
-  forgotError.value = '';
-  unverifiedEmail.value = '';
 }
 
 function switchTab(next) {
@@ -147,51 +137,8 @@ async function submitLogin() {
     window.setTimeout(() => router.push(tujuanSetelahMasuk()), 350);
   } catch (err) {
     loginLoading.value = false;
-    if (err?.detail?.code === 'EMAIL_NOT_VERIFIED') {
-      unverifiedEmail.value = loginForm.value.email.trim().toLowerCase();
-    }
     setAlert('danger', 'Tidak dapat masuk', errorMessage(err));
     nextTick(() => loginPasswordInput.value?.select?.());
-  }
-}
-
-async function submitForgot() {
-  if (submitting.value) return;
-  alert.value = null;
-  forgotTouched.value = true;
-  const email = forgotForm.value.email.trim().toLowerCase();
-  forgotError.value = EMAIL_RE.test(email) ? '' : 'Format email tidak valid.';
-  if (forgotError.value) return;
-
-  forgotLoading.value = true;
-  try {
-    const res = await forgotPassword(email);
-    setAlert(
-      'success',
-      'Permintaan terkirim',
-      res?.message || 'Jika email terdaftar, tautan reset password telah dikirim.',
-    );
-  } catch (err) {
-    setAlert('danger', 'Permintaan gagal', errorMessage(err));
-  } finally {
-    forgotLoading.value = false;
-  }
-}
-
-async function kirimUlangVerifikasi() {
-  if (!unverifiedEmail.value || resendLoading.value) return;
-  resendLoading.value = true;
-  try {
-    const res = await resendVerification(unverifiedEmail.value);
-    setAlert(
-      'info',
-      'Email verifikasi dikirim ulang',
-      res?.message || 'Periksa kotak masuk emailmu untuk tautan verifikasi baru.',
-    );
-  } catch (err) {
-    setAlert('danger', 'Gagal mengirim ulang', errorMessage(err));
-  } finally {
-    resendLoading.value = false;
   }
 }
 
@@ -289,26 +236,18 @@ watch(
         <p class="text-xs font-bold uppercase tracking-[0.14em] text-brand-600">Akun Mahasiswa</p>
       </div>
       <h2 class="mt-2 text-2xl font-bold tracking-tight text-slate-900">
-        {{
-          tab === 'masuk'
-            ? 'Selamat datang kembali'
-            : tab === 'daftar'
-              ? 'Buat akun baru'
-              : 'Lupa password?'
-        }}
+        {{ tab === 'masuk' ? 'Selamat datang kembali' : 'Buat akun baru' }}
       </h2>
       <p class="mt-1.5 text-sm text-slate-500">
         {{
           tab === 'masuk'
             ? 'Masuk untuk memeriksa dokumen dan membuka riwayat pemeriksaanmu.'
-            : tab === 'daftar'
-              ? 'Isi formulir di bawah untuk membuat akun mahasiswa.'
-              : 'Masukkan email terdaftar untuk menerima tautan pengaturan ulang password.'
+            : 'Isi formulir di bawah untuk membuat akun mahasiswa.'
         }}
       </p>
 
       <!-- Tab Masuk / Daftar -->
-      <div v-if="tab !== 'lupa'" class="mt-6 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
+      <div class="mt-6 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
         <button
           type="button"
           class="rounded-lg px-3 py-2 text-sm font-semibold transition"
@@ -335,17 +274,7 @@ watch(
         :message="alert.message"
         dismissible
         @close="alert = null"
-      >
-        <button
-          v-if="unverifiedEmail"
-          type="button"
-          class="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold underline"
-          :disabled="resendLoading"
-          @click="kirimUlangVerifikasi"
-        >
-          {{ resendLoading ? 'Mengirim ulang…' : 'Kirim ulang tautan verifikasi email' }}
-        </button>
-      </UiAlert>
+      />
 
       <!-- ==================== TAB MASUK ==================== -->
       <form v-if="tab === 'masuk'" class="mt-5 space-y-4" @submit.prevent="submitLogin">
@@ -369,16 +298,7 @@ watch(
         </div>
 
         <div>
-          <div class="flex items-center justify-between gap-2">
-            <label for="password" class="field-label">Password</label>
-            <button
-              type="button"
-              class="text-xs font-semibold text-brand-700 hover:underline"
-              @click="forgotForm.email = loginForm.email; switchTab('lupa')"
-            >
-              Lupa password?
-            </button>
-          </div>
+          <label for="password" class="field-label">Password</label>
           <div class="relative">
             <LockKeyhole class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
@@ -430,44 +350,6 @@ watch(
           <button type="button" class="shrink-0 font-semibold text-brand-700 hover:underline" @click="isiDemo">
             Isi demo
           </button>
-        </div>
-      </form>
-
-      <!-- ==================== TAB LUPA PASSWORD ==================== -->
-      <form v-else-if="tab === 'lupa'" class="mt-5 space-y-4" @submit.prevent="submitForgot">
-        <div>
-          <label for="email-lupa" class="field-label">Email Terdaftar</label>
-          <div class="relative">
-            <Mail class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-            <input
-              id="email-lupa"
-              v-model="forgotForm.email"
-              type="email"
-              autocomplete="email"
-              :class="inputClass(forgotTouched && forgotError, 'pl-10')"
-              placeholder="nama@email.com"
-              required
-              @input="forgotError = ''"
-            />
-          </div>
-          <p v-if="forgotTouched && forgotError" class="field-error">{{ forgotError }}</p>
-        </div>
-
-        <button type="submit" :class="btn('primary', 'md', 'w-full')" :disabled="submitting">
-          <Loader2 v-if="forgotLoading" class="h-4 w-4 animate-spin" />
-          <template v-else>
-            Kirim Tautan Reset Password
-            <ArrowRight class="h-4 w-4" />
-          </template>
-        </button>
-
-        <div class="flex items-center justify-between text-xs text-slate-500">
-          <button type="button" class="font-semibold text-brand-700 hover:underline" @click="switchTab('masuk')">
-            Kembali ke Masuk
-          </button>
-          <RouterLink to="/reset-password" class="font-semibold text-slate-600 hover:text-brand-700 hover:underline">
-            Sudah punya token?
-          </RouterLink>
         </div>
       </form>
 

@@ -82,7 +82,6 @@ export function saveLogin(payload) {
     paket: user.paket || 'Gratis',
     is_premium: Boolean(user.is_premium),
     premium_berakhir: user.premium_berakhir || null,
-    email_verified: user.email_verified !== false,
     default_password_warning: Boolean(data.default_password_warning),
     masuk: apiSession.masuk || new Date().toISOString(),
     kedaluwarsa: data.kedaluwarsa || null,
@@ -249,42 +248,6 @@ export function register(payload) {
   });
 }
 
-export function forgotPassword(email) {
-  return request('/api/auth/forgot-password', {
-    method: 'POST',
-    body: { email },
-    auth: false,
-    timeout: 20000,
-  });
-}
-
-export function resetPassword(payload) {
-  return request('/api/auth/reset-password', {
-    method: 'POST',
-    body: payload,
-    auth: false,
-    timeout: 20000,
-  });
-}
-
-export function verifyEmail(token) {
-  return request('/api/auth/verify-email', {
-    method: 'POST',
-    body: { token },
-    auth: false,
-    timeout: 20000,
-  });
-}
-
-export function resendVerification(email) {
-  return request('/api/auth/resend-verification', {
-    method: 'POST',
-    body: { email },
-    auth: false,
-    timeout: 20000,
-  });
-}
-
 export function health() {
   return request('/api/health', { auth: false });
 }
@@ -301,7 +264,6 @@ export function updateSessionUser(user, extra = {}) {
     paket: user.paket !== undefined ? user.paket : (current.paket || 'Gratis'),
     is_premium: user.is_premium !== undefined ? Boolean(user.is_premium) : Boolean(current.is_premium),
     premium_berakhir: user.premium_berakhir !== undefined ? user.premium_berakhir : (current.premium_berakhir || null),
-    email_verified: user.email_verified !== undefined ? Boolean(user.email_verified) : (current.email_verified !== false),
     default_password_warning: extra.default_password_warning !== undefined
       ? Boolean(extra.default_password_warning)
       : Boolean(current.default_password_warning),

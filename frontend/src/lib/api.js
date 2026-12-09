@@ -214,7 +214,12 @@ export function errorMessage(err) {
   if (!err) return 'Terjadi kesalahan tidak dikenal.';
   if (err.network) return err.message;
   if (err.timeout) return err.message;
-  if (err.status === 401) return 'Sesi kamu sudah berakhir. Silakan masuk kembali.';
+  if (err.status === 401) {
+    if (err.path && /^\/api\/auth\/(login|password)/i.test(err.path) && err.message) {
+      return err.message;
+    }
+    return 'Sesi kamu sudah berakhir. Silakan masuk kembali.';
+  }
   if (err.status === 403) return err.message || 'Akses ditolak.';
   return err.message || 'Permintaan gagal diproses.';
 }

@@ -2,9 +2,26 @@
 
 const fs = require('fs');
 const path = require('path');
-const { PDFParse } = require('pdf-parse');
-const mammoth = require('mammoth');
 const { AppError } = require('../utils/errors');
+
+let cachedPdfParse = null;
+let cachedMammoth = null;
+
+function loadPdfParse() {
+  if (!cachedPdfParse) {
+    // Dimuat secara lazy agar cold start serverless (auth/health) tidak terbebani
+    // atau gagal oleh dependensi native pdfjs-dist / @napi-rs/canvas.
+    ({ PDFParse: cachedPdfParse } = require('pdf-parse'));
+  }
+  return cachedPdfParse;
+}
+
+function loadMammoth() {
+  if (!cachedMammoth) {
+    cachedMammoth = require('mammoth');
+  }
+  return cachedMammoth;
+}
 
 function jenisDokumenEkstraksi(filePath, mimeType) {
   const ekstensi = path.extname(String(filePath || '')).toLowerCase();
@@ -94,6 +111,7 @@ function createExtractorService(config) {
 
     try {
       if (format === 'pdf') {
+        const PDFParse = loadPdfParse();
         const parser = new PDFParse({ data: new Uint8Array(fs.readFileSync(filePath)) });
         try {
           const keluaran = await parser.getText();
@@ -103,6 +121,7 @@ function createExtractorService(config) {
           await parser.destroy().catch(() => { /* sudah dilepas */ });
         }
       } else {
+        const mammoth = loadMammoth();
         const keluaran = await mammoth.extractRawText({ path: filePath });
         teks = keluaran.value;
       }

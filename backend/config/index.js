@@ -129,6 +129,9 @@ function loadConfig(overrides = {}) {
     if (env.VERCEL_URL) {
       vercelOrigins.push(`https://${String(env.VERCEL_URL).replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`);
     }
+    if (env.VERCEL_BRANCH_URL) {
+      vercelOrigins.push(`https://${String(env.VERCEL_BRANCH_URL).replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`);
+    }
     if (env.VERCEL_PROJECT_PRODUCTION_URL) {
       vercelOrigins.push(`https://${String(env.VERCEL_PROJECT_PRODUCTION_URL).replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`);
     }

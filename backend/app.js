@@ -89,19 +89,32 @@ function createApp(configOverrides = {}) {
     ? null
     : config.CORS_ORIGIN.split(',').map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean);
 
-  app.use(cors({
-    origin: (origin, cb) => {
-      // Permintaan same-origin / server-to-server / CLI tidak selalu punya header Origin
-      if (!origin || !allowedOrigins) return cb(null, true);
-      const normalized = String(origin).trim().replace(/\/+$/, '');
-      if (allowedOrigins.includes(normalized)) return cb(null, true);
-      return cb(new AppError(403, `Origin tidak diizinkan oleh kebijakan CORS: ${origin}`));
-    },
-    credentials: Boolean(allowedOrigins),
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-    exposedHeaders: ['Content-Length', 'X-Total-Count', 'X-RateLimit-Limit', 'X-RateLimit-Remaining'],
-    maxAge: 86400,
+  function isSameOriginRequest(req, normalizedOrigin) {
+    const rawHost = String(req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    if (!rawHost) return false;
+    const rawProto = String(req.get('x-forwarded-proto') || req.protocol || 'http')
+      .split(',')[0].trim().toLowerCase();
+    return normalizedOrigin === `${rawProto}://${rawHost}`.replace(/\/+$/, '');
+  }
+
+  app.use(cors((req, cb) => {
+    const origin = req.get('origin');
+    const baseOptions = {
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+      exposedHeaders: ['Content-Length', 'X-Total-Count', 'X-RateLimit-Limit', 'X-RateLimit-Remaining'],
+      maxAge: 86400,
+    };
+
+    // Permintaan same-origin / server-to-server / CLI tidak selalu punya header Origin
+    if (!origin) return cb(null, { ...baseOptions, origin: true, credentials: Boolean(allowedOrigins) });
+    if (!allowedOrigins) return cb(null, { ...baseOptions, origin: true, credentials: false });
+
+    const normalized = String(origin).trim().replace(/\/+$/, '');
+    if (isSameOriginRequest(req, normalized) || allowedOrigins.includes(normalized)) {
+      return cb(null, { ...baseOptions, origin: true, credentials: true });
+    }
+    return cb(new AppError(403, `Origin tidak diizinkan oleh kebijakan CORS: ${origin}`));
   }));
 
   app.use(express.json({ limit: '1mb' }));

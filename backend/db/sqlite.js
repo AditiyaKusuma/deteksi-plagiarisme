@@ -1,10 +1,11 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
 const { hashPassword } = require('../utils/security');
-const { buatIdPengguna, ambilField } = require('../utils/helpers');
+const { ambilField } = require('../utils/helpers');
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS pengguna (
@@ -365,12 +366,41 @@ function toPlainAiConfig(row) {
 }
 
 function createDatabase(config) {
-  fs.mkdirSync(config.DATA_DIR, { recursive: true });
-  fs.mkdirSync(config.UPLOAD_DIR, { recursive: true });
-  fs.mkdirSync(config.PROOF_DIR, { recursive: true });
+  let dataDir = config.DATA_DIR;
+  let uploadDir = config.UPLOAD_DIR;
+  let proofDir = config.PROOF_DIR;
+  let sqliteFile = config.SQLITE_FILE;
 
-  const db = new DatabaseSync(config.SQLITE_FILE);
-  db.exec('PRAGMA journal_mode = WAL;');
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(uploadDir, { recursive: true });
+    fs.mkdirSync(proofDir, { recursive: true });
+  } catch (err) {
+    // Di lingkungan serverless (Vercel), filesystem selain /tmp bersifat read-only.
+    // Bila env DATA_DIR keliru mengarah ke jalur read-only, otomatis fallback ke /tmp.
+    if (config.IS_VERCEL && (err.code === 'EROFS' || err.code === 'EACCES' || err.code === 'EPERM')) {
+      dataDir = path.join(os.tmpdir(), 'ippl-data');
+      uploadDir = path.join(dataDir, 'uploads');
+      proofDir = path.join(uploadDir, 'proofs');
+      sqliteFile = path.join(dataDir, 'ippl.db');
+      config.DATA_DIR = dataDir;
+      config.UPLOAD_DIR = uploadDir;
+      config.PROOF_DIR = proofDir;
+      config.SQLITE_FILE = sqliteFile;
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(uploadDir, { recursive: true });
+      fs.mkdirSync(proofDir, { recursive: true });
+    } else {
+      throw err;
+    }
+  }
+
+  const db = new DatabaseSync(sqliteFile);
+  try {
+    db.exec('PRAGMA journal_mode = WAL;');
+  } catch {
+    db.exec('PRAGMA journal_mode = DELETE;');
+  }
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA_SQL);
 
@@ -918,7 +948,7 @@ function createDatabase(config) {
       withTransaction(() => {
         if (config.SEED_DEMO_USERS !== false) {
           stmtInsertUser.run(
-            buatIdPengguna(),
+            'USR-DEMO0001',
             'Aditiya Kusuma',
             '11241002',
             'aditiya@example.com',
@@ -931,7 +961,7 @@ function createDatabase(config) {
           );
         }
         stmtInsertUser.run(
-          buatIdPengguna(),
+          'USR-ADMIN001',
           'Administrator Sistem',
           null,
           adminEmail,

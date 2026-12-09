@@ -1545,6 +1545,69 @@ describe('Upload Asinkron (/api/upload/async & /api/jobs/:id), Server-Side Pagin
     }
   });
 
+  it('Mode Vercel mengizinkan POST same-origin lintas alias/branch dan mempertahankan sesi akun seed antar instance', async () => {
+    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vercel-a-'));
+    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vercel-b-'));
+    const appA = createApp({
+      VERCEL: '1',
+      DATA_DIR: dirA,
+      AUTH_SECRET: 'shared-vercel-secret',
+      CORS_ORIGIN: 'http://localhost:5173',
+      RATE_LIMIT_DISABLED: 'true',
+    });
+    const appB = createApp({
+      VERCEL: '1',
+      DATA_DIR: dirB,
+      AUTH_SECRET: 'shared-vercel-secret',
+      CORS_ORIGIN: 'http://localhost:5173',
+      RATE_LIMIT_DISABLED: 'true',
+    });
+    const srvA = await startServer(appA.app);
+    const srvB = await startServer(appB.app);
+    try {
+      // Same-origin POST via proxy headers (domain alias/branch Vercel) harus diizinkan
+      const loginSameOrigin = await fetchJson(`${srvA.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://deteksi-plagiarisme-git-main.vercel.app',
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Host': 'deteksi-plagiarisme-git-main.vercel.app',
+        },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123', peran: 'Mahasiswa' }),
+      });
+      assert.equal(loginSameOrigin.status, 200);
+      assert.equal(loginSameOrigin.json.user.id, 'USR-DEMO0001');
+
+      // Cross-origin tidak dikenal tetap ditolak 403
+      const crossBlocked = await fetchJson(`${srvA.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil-domain.example',
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Host': 'deteksi-plagiarisme.vercel.app',
+        },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123' }),
+      });
+      assert.equal(crossBlocked.status, 403);
+
+      // Token dari instance A tetap sah di instance B (ID seed deterministik + AUTH_SECRET sama)
+      const meOnB = await fetchJson(`${srvB.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${loginSameOrigin.json.token}` },
+      });
+      assert.equal(meOnB.status, 200);
+      assert.equal(meOnB.json.user.email, 'aditiya@example.com');
+    } finally {
+      await stopServer(srvA.server);
+      await stopServer(srvB.server);
+      appA.cleanup();
+      appB.cleanup();
+      fs.rmSync(dirA, { recursive: true, force: true });
+      fs.rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
   it('POST /api/upload/async (dan ?async=true) mengembalikan 202, polling /api/jobs/:id hingga completed, serta memproteksi IDOR', async () => {
     const pdf = buatPdfMinimal(
       'Proposal penelitian tugas akhir tentang arsitektur unggah dokumen asinkron berbasis job queue dan SQLite.',

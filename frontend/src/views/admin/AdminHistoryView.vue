@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router';
 import {
   BarChart3,
+  ChevronLeft,
+  ChevronRight,
   Clock3,
   FileSearch,
   FolderOpen,
@@ -25,9 +27,11 @@ import { btn, inputClass, badge } from '@/lib/ui';
 
 const route = useRoute();
 
+const PAGE_SIZE = 20;
 const ambang = reactive({ tinggi: 50, sedang: 20 });
 const rows = ref([]);
 const total = ref(0);
+const uniqueDocs = ref(0);
 const serverAverage = ref(null);
 const serverSummary = ref(null);
 const error = ref(null);
@@ -35,6 +39,7 @@ const loading = ref(true);
 const search = ref('');
 const filterLevel = ref('');
 const sort = ref('terbaru');
+const page = ref(1);
 const isDev = import.meta.env.DEV;
 const demoMode = ref('normal');
 
@@ -149,7 +154,11 @@ async function loadHistory() {
   loading.value = true;
   error.value = null;
 
-  const query = { limit: 200, offset: 0 };
+  const query = {
+    limit: PAGE_SIZE,
+    offset: (page.value - 1) * PAGE_SIZE,
+    sort: sort.value,
+  };
   if (search.value.trim()) query.q = search.value.trim();
   if (filterLevel.value) query.klasifikasi = filterLevel.value;
   if (nimFromQuery.value) query.nim = nimFromQuery.value;
@@ -158,12 +167,14 @@ async function loadHistory() {
     const result = await request('/api/admin/histories', { query });
     rows.value = (result?.data || []).map(normalize);
     total.value = typeof result?.total === 'number' ? result.total : rows.value.length;
+    uniqueDocs.value = typeof result?.dokumen_unik === 'number' ? result.dokumen_unik : rows.value.length;
     serverAverage.value =
       typeof result?.rata_rata_skor === 'number' ? result.rata_rata_skor : null;
     serverSummary.value = result?.ringkasan_klasifikasi || null;
   } catch (err) {
     rows.value = [];
     total.value = 0;
+    uniqueDocs.value = 0;
     serverAverage.value = null;
     serverSummary.value = null;
     error.value = err;
@@ -177,91 +188,64 @@ function refresh() {
   loadHistory();
 }
 
+const hasFilter = computed(() => Boolean(search.value.trim() || filterLevel.value || nimFromQuery.value));
 const hasFailure = computed(() => demoMode.value === 'gagal' || Boolean(error.value));
 const hasEmpty = computed(
   () =>
     !hasFailure.value &&
     !loading.value &&
-    (demoMode.value === 'kosong' || rows.value.length === 0),
+    (demoMode.value === 'kosong' || (total.value === 0 && !hasFilter.value)),
 );
-const showTable = computed(() => !hasFailure.value && !hasEmpty.value && !loading.value);
+const searchEmpty = computed(
+  () => !hasFailure.value && !loading.value && total.value === 0 && hasFilter.value,
+);
+const showTable = computed(() => !hasFailure.value && !hasEmpty.value && !searchEmpty.value && !loading.value);
 
-const visibleRows = computed(() => {
-  if (hasFailure.value || demoMode.value === 'kosong') return [];
+const visibleRows = computed(() => (hasFailure.value || demoMode.value === 'kosong' ? [] : rows.value));
 
-  const keyword = search.value.trim().toLowerCase();
-  const selectedLevel = filterLevel.value;
-
-  const filtered = rows.value.filter((row) => {
-    const rowLevel = levelOf(row.score).key;
-    if (selectedLevel && rowLevel !== selectedLevel) return false;
-    if (!keyword) return true;
-    return `${row.document.title} ${row.document.nim}`.toLowerCase().includes(keyword);
-  });
-
-  return filtered.sort((a, b) => {
-    const ta = new Date(a.createdAt || 0).getTime() || 0;
-    const tb = new Date(b.createdAt || 0).getTime() || 0;
-
-    if (sort.value === 'terlama') return ta - tb;
-    if (sort.value === 'skor-desc') return b.score - a.score || tb - ta;
-    if (sort.value === 'skor-asc') return a.score - b.score || tb - ta;
-    return tb - ta;
-  });
+const pageCount = computed(() => Math.max(Math.ceil(total.value / PAGE_SIZE), 1));
+const currentPage = computed(() => Math.min(Math.max(page.value, 1), pageCount.value));
+const pageNumbers = computed(() => {
+  const list = [];
+  for (let i = Math.max(1, currentPage.value - 2); i <= Math.min(pageCount.value, currentPage.value + 2); i += 1) {
+    list.push(i);
+  }
+  return list;
 });
 
-const searchEmpty = computed(
-  () =>
-    showTable.value &&
-    rows.value.length > 0 &&
-    visibleRows.value.length === 0,
-);
+function goToPage(target) {
+  const next = Math.min(Math.max(target, 1), pageCount.value);
+  if (next === page.value) return;
+  page.value = next;
+  loadHistory();
+}
 
 const stats = computed(() => {
-  const list = visibleRows.value;
-  const count = list.length;
-  const sum = list.reduce((acc, row) => acc + row.score, 0);
-  const average = count ? Math.round(sum / count) : 0;
-
-  let low = 0;
-  let medium = 0;
-  let high = 0;
-  const titles = new Set();
-
-  list.forEach((row) => {
-    const key = levelOf(row.score).key;
-    if (key === 'tinggi') high += 1;
-    else if (key === 'sedang') medium += 1;
-    else low += 1;
-    titles.add(row.document.title);
-  });
-
-  let totalValue = demoMode.value === 'kosong' ? 0 : total.value || rows.value.length;
-  let averageValue = count
-    ? `${average}%`
-    : serverAverage.value != null
-      ? `${Math.round(serverAverage.value)}%`
-      : '—';
-  let highValue = high;
-
-  if (!count && serverSummary.value) {
-    averageValue = serverAverage.value != null ? `${Math.round(serverAverage.value)}%` : '—';
-    highValue = Number(serverSummary.value.Tinggi) || 0;
+  if (hasFailure.value || demoMode.value === 'kosong') {
+    return {
+      total: '0',
+      average: '—',
+      high: '0',
+      documents: '0',
+      low: '0',
+      medium: '0',
+      highCount: '0',
+      lowBar: 0,
+      mediumBar: 0,
+      highBar: 0,
+    };
   }
 
-  if (hasFailure.value) {
-    totalValue = 0;
-    averageValue = '—';
-    highValue = 0;
-  }
-
-  const basis = count || 1;
+  const low = Number(serverSummary.value?.Rendah) || 0;
+  const medium = Number(serverSummary.value?.Sedang) || 0;
+  const high = Number(serverSummary.value?.Tinggi) || 0;
+  const basis = low + medium + high || 1;
 
   return {
-    total: String(totalValue),
-    average: averageValue,
-    high: String(highValue),
-    documents: String(titles.size),
+    total: String(total.value),
+    average: serverAverage.value != null ? `${Math.round(serverAverage.value)}%` : '—',
+    high: String(high),
+    documents: String(uniqueDocs.value),
     low: String(low),
     medium: String(medium),
     highCount: String(high),
@@ -276,7 +260,9 @@ const infoText = computed(() => {
   if (hasFailure.value) return 'Data riwayat tidak dapat ditampilkan.';
   if (hasEmpty.value) return 'Riwayat pemeriksaan belum tersedia.';
   if (searchEmpty.value) return 'Tidak ada riwayat yang sesuai dengan pencarian atau filter.';
-  return `Menampilkan ${visibleRows.value.length} dari ${total.value} riwayat${
+  const start = (currentPage.value - 1) * PAGE_SIZE + 1;
+  const end = start + visibleRows.value.length - 1;
+  return `Menampilkan ${start}–${end} dari ${total.value} riwayat${
     nimFromQuery.value ? ` untuk NIM ${nimFromQuery.value}` : ''
   }.`;
 });
@@ -309,19 +295,13 @@ function printPage() {
 }
 
 watch(search, () => {
+  page.value = 1;
   if (searchTimer) window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(loadHistory, 350);
 });
 
-watch(filterLevel, () => {
-  loadHistory();
-});
-
-watch(demoMode, () => {
-  loadHistory();
-});
-
-watch(nimFromQuery, () => {
+watch([filterLevel, sort, demoMode, nimFromQuery], () => {
+  page.value = 1;
   loadHistory();
 });
 
@@ -565,6 +545,44 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
+
+        <div v-if="pageCount > 1" class="flex flex-col gap-3 border-t border-slate-100 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 no-print">
+          <p class="text-xs text-slate-500">{{ infoText }}</p>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="grid h-8 w-8 place-items-center rounded-lg text-slate-500 ring-1 ring-inset ring-slate-200 transition hover:bg-slate-100 disabled:opacity-40"
+              :disabled="currentPage === 1"
+              aria-label="Halaman sebelumnya"
+              @click="goToPage(currentPage - 1)"
+            >
+              <ChevronLeft class="h-4 w-4" />
+            </button>
+            <button
+              v-for="number in pageNumbers"
+              :key="number"
+              type="button"
+              class="grid h-8 min-w-8 place-items-center rounded-lg px-2 text-xs font-semibold transition"
+              :class="
+                number === currentPage
+                  ? 'bg-brand-600 text-white'
+                  : 'text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100'
+              "
+              @click="goToPage(number)"
+            >
+              {{ number }}
+            </button>
+            <button
+              type="button"
+              class="grid h-8 w-8 place-items-center rounded-lg text-slate-500 ring-1 ring-inset ring-slate-200 transition hover:bg-slate-100 disabled:opacity-40"
+              :disabled="currentPage === pageCount"
+              aria-label="Halaman berikutnya"
+              @click="goToPage(currentPage + 1)"
+            >
+              <ChevronRight class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
       </div>
     </section>
 

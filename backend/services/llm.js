@@ -3,24 +3,6 @@
 const { AppError } = require('../utils/errors');
 const { keAngka, batasiAngka, keBoolean, kunciLonggar, jedaMs } = require('../utils/helpers');
 
-const SKEMA_KELUARAN = {
-  overall_similarity_score: 'number 0-100',
-  classification_level: '"Rendah" | "Sedang" | "Tinggi"',
-  structure_analysis: {
-    'Cover / Halaman Judul': 'boolean',
-    'Bab I Pendahuluan': 'boolean',
-    'Bab II Tinjauan Pustaka': 'boolean',
-    'Bab III Metodologi': 'boolean',
-  },
-  flagged_passages: [
-    {
-      text: 'string (kutipan persis dari dokumen, maksimal 300 karakter)',
-      similarity_percentage: 'number 0-100',
-      source_reference: 'string (perkiraan sumber/referensi)',
-    },
-  ],
-};
-
 const PROMPT_SISTEM_INTI = 'Anda adalah sistem penguji orisinalitas dokumen akademik '
   + 'proposal dan laporan TA. Tugas Anda adalah menganalisis teks yang diberikan, '
   + 'mengidentifikasi indikasi kemiripan/plagiarisme, memeriksa kelengkapan struktur bab, '
@@ -33,6 +15,32 @@ const CONTOH_KUTIPAN = {
 };
 
 function createLlmService({ config, aiConfigService, extractorService }) {
+  function daftarStruktur(jenisDokumen) {
+    if (typeof config.strukturUntukJenis === 'function') {
+      return config.strukturUntukJenis(jenisDokumen);
+    }
+    return Array.isArray(config.STRUKTUR_DOKUMEN) ? [...config.STRUKTUR_DOKUMEN] : [];
+  }
+
+  function skemaKeluaranUntuk(jenisDokumen) {
+    const structure_analysis = {};
+    daftarStruktur(jenisDokumen).forEach((bagian) => {
+      structure_analysis[bagian] = 'boolean';
+    });
+    return {
+      overall_similarity_score: 'number 0-100',
+      classification_level: '"Rendah" | "Sedang" | "Tinggi"',
+      structure_analysis,
+      flagged_passages: [
+        {
+          text: 'string (kutipan persis dari dokumen, maksimal 300 karakter)',
+          similarity_percentage: 'number 0-100',
+          source_reference: 'string (perkiraan sumber/referensi)',
+        },
+      ],
+    };
+  }
+
   function alamatOpenAI(k) {
     // Bila pengguna sempat menyimpan endpoint Ollama lama (/api/generate), arahkan
     // ke endpoint kompatibel OpenAI (/v1/chat/completions).
@@ -51,13 +59,27 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     return /\/messages$/i.test(k.endpoint) ? k.endpoint : `${k.endpoint}/messages`;
   }
 
-  function promptSistem() {
+  function promptSistem(jenisDokumen = 'Proposal Tugas Akhir', opsiFilter = {}) {
     const k = aiConfigService.konfigLlm();
+    const aturanTambahan = [];
+    if (opsiFilter.abaikanDaftarPustaka) {
+      aturanTambahan.push(
+        '- Abaikan isi bagian Daftar Pustaka / Referensi saat menilai skor kemiripan plagiarisme '
+        + '(jangan tandai entri daftar pustaka di flagged_passages), tetapi tetap periksa keberadaan '
+        + 'heading "Daftar Pustaka" pada structure_analysis.',
+      );
+    }
+    if (opsiFilter.abaikanKutipan) {
+      aturanTambahan.push(
+        '- Abaikan kutipan langsung di dalam tanda petik ("..." atau “...”) saat menilai skor kemiripan plagiarisme.',
+      );
+    }
+
     return [
       PROMPT_SISTEM_INTI,
       '',
       'SKEMA JSON YANG WAJIB DIIKUTI (nama kunci sama persis, tanpa kunci tambahan):',
-      JSON.stringify(SKEMA_KELUARAN, null, 2),
+      JSON.stringify(skemaKeluaranUntuk(jenisDokumen), null, 2),
       '',
       'ATURAN',
       '- Balas HANYA satu objek JSON valid: tanpa penjelasan, tanpa markdown, tanpa pagar kode.',
@@ -69,13 +91,14 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       '- flagged_passages: maksimal 10 temuan, diurutkan dari persentase terbesar.',
       '- Isi "text" dengan kutipan PERSIS dari dokumen, bukan karangan (maksimal 300 karakter).',
       '- Bila tidak ada indikasi kemiripan, kirim flagged_passages sebagai array kosong.',
+      ...aturanTambahan,
       '- Seluruh isi balasan memakai bahasa Indonesia.',
     ].join('\n');
   }
 
-  function susunPromptAnalisis(meta, teks, infoPanjang) {
+  function susunPromptAnalisis(meta, teks, infoPanjang, opsiFilter = {}) {
     return {
-      system: promptSistem(),
+      system: promptSistem(meta.jenis_dokumen, opsiFilter),
       user: [
         'DATA DOKUMEN',
         `- NIM            : ${meta.nim}`,
@@ -365,7 +388,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     });
   }
 
-  function normalisasiHasilLLM(mentah) {
+  function normalisasiHasilLLM(mentah, jenisDokumen = 'Proposal Tugas Akhir') {
     if (!mentah || typeof mentah !== 'object' || Array.isArray(mentah)) {
       throw new AppError(502, 'Keluaran LLM bukan objek JSON.');
     }
@@ -392,7 +415,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     }
 
     const structure_analysis = {};
-    config.STRUKTUR_DOKUMEN.forEach((nama) => {
+    daftarStruktur(jenisDokumen).forEach((nama) => {
       const alias = config.ALIAS_STRUKTUR[nama] || [nama];
       const nilaiDitemukan = alias
         .map((a) => petaStruktur.get(kunciLonggar(a)))
@@ -429,7 +452,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  function bagianKurangLengkap(mentah) {
+  function bagianKurangLengkap(mentah, jenisDokumen = 'Proposal Tugas Akhir') {
     if (!mentah || typeof mentah !== 'object' || Array.isArray(mentah)) {
       return ['objek JSON'];
     }
@@ -444,7 +467,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       kurang.push('structure_analysis');
     } else {
       const kunciAda = new Set(Object.keys(mentahStruktur).map(kunciLonggar));
-      config.STRUKTUR_DOKUMEN.forEach((nama) => {
+      daftarStruktur(jenisDokumen).forEach((nama) => {
         const alias = config.ALIAS_STRUKTUR[nama] || [nama];
         if (!alias.some((a) => kunciAda.has(kunciLonggar(a)))) {
           kurang.push(`structure_analysis["${nama}"]`);
@@ -481,7 +504,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  function gabungHasilBagian(daftar) {
+  function gabungHasilBagian(daftar, jenisDokumen = 'Proposal Tugas Akhir') {
     if (!daftar.length) {
       throw new AppError(502, 'Analisis bertahap tidak menghasilkan keluaran.');
     }
@@ -494,7 +517,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     ) / bobot);
 
     const structure_analysis = {};
-    config.STRUKTUR_DOKUMEN.forEach((nama) => {
+    daftarStruktur(jenisDokumen).forEach((nama) => {
       structure_analysis[nama] = daftar.some((d) => d.hasil.structure_analysis[nama] === true);
     });
 
@@ -519,9 +542,10 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  async function analisisDenganLLM(meta, ekstraksi) {
+  async function analisisDenganLLM(meta, ekstraksi, opsiFilter = {}, onProgress = null) {
     const k = aiConfigService.konfigLlm();
     const mulai = Date.now();
+    const jenisDokumen = meta.jenis_dokumen || 'Proposal Tugas Akhir';
 
     const pecahan = pecahTeksMenjadiBagian(ekstraksi.teks, config.TARGET_KATA_BAGIAN);
     let rencana;
@@ -545,11 +569,23 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     let koreksiDipakai = false;
 
     for (const b of rencana) {
+      if (typeof onProgress === 'function') {
+        onProgress({
+          status: 'analyzing',
+          tahap: 'analyzing',
+          bagian_saat_ini: b.nomor,
+          total_bagian: rencana.length,
+          pesan_status: rencana.length > 1
+            ? `Menganalisis bagian ${b.nomor} dari ${rencana.length} dengan AI…`
+            : 'Menganalisis teks dokumen dengan AI/LLM…',
+        });
+      }
+
       const prompt = susunPromptAnalisis(meta, b.teks, {
         dipotong: Boolean(b.dipotong),
         totalKata: ekstraksi.kata,
         bagian: pecahan ? { nomor: b.nomor, jumlah: rencana.length } : null,
-      });
+      }, opsiFilter);
 
       let balasan = await panggilLLM(prompt);
       percobaan += balasan.percobaan;
@@ -564,7 +600,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
         galatUrai = err;
       }
 
-      const kurang = galatUrai ? ['JSON tidak dapat dibaca'] : bagianKurangLengkap(mentah);
+      const kurang = galatUrai ? ['JSON tidak dapat dibaca'] : bagianKurangLengkap(mentah, jenisDokumen);
 
       if (k.koreksiOtomatis && (galatUrai || kurang.length)) {
         console.warn(`[llm] koreksi otomatis: keluaran belum lengkap (${kurang.join(', ')}); mengirim ulang permintaan.`);
@@ -592,10 +628,10 @@ function createLlmService({ config, aiConfigService, extractorService }) {
         token.total += Number(balasan.penggunaan.total_tokens) || 0;
       }
 
-      hasilBagian.push({ hasil: normalisasiHasilLLM(mentah), kata: b.kata });
+      hasilBagian.push({ hasil: normalisasiHasilLLM(mentah, jenisDokumen), kata: b.kata });
     }
 
-    const hasil = gabungHasilBagian(hasilBagian);
+    const hasil = gabungHasilBagian(hasilBagian, jenisDokumen);
     const kataTerkirim = rencana.reduce((jumlah, b) => jumlah + b.kata, 0);
     const bertahap = Boolean(pecahan);
 
@@ -634,18 +670,19 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  function simulasikanAnalisis() {
+  function simulasikanAnalisis(jenisDokumen = 'Proposal Tugas Akhir') {
     const skor = 28;
+    const daftar = daftarStruktur(jenisDokumen);
+    const structure_analysis = {};
+    daftar.forEach((bagian, idx) => {
+      // Simulasikan mayoritas bagian terdeteksi dengan 1 bagian terakhir sebelum Daftar Pustaka belum lengkap
+      structure_analysis[bagian] = daftar.length >= 2 ? idx !== daftar.length - 2 : true;
+    });
     return {
       status: 'success',
       overall_similarity_score: skor,
       classification_level: aiConfigService.klasifikasiIndikasi(skor),
-      structure_analysis: {
-        'Cover / Halaman Judul': true,
-        'Bab I Pendahuluan': true,
-        'Bab II Tinjauan Pustaka': true,
-        'Bab III Metodologi': false,
-      },
+      structure_analysis,
       flagged_passages: [
         {
           text: CONTOH_KUTIPAN.text,
@@ -689,7 +726,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  async function analisisDokumen(meta, ekstraksi, req) {
+  async function analisisDokumen(meta, ekstraksi, req, opsiFilter = {}, onProgress = null) {
     if (!aiConfigService.llmSiap()) {
       const pesan = 'Analisis AI belum dikonfigurasi: aktifkan layanan AI dan isi kunci API '
         + 'pada panel Admin "Pengaturan AI", atau isi LLM_API_KEY pada berkas .env.';
@@ -701,15 +738,24 @@ function createLlmService({ config, aiConfigService, extractorService }) {
           llm_dikonfigurasi: false,
         });
       }
+      if (typeof onProgress === 'function') {
+        onProgress({
+          status: 'analyzing',
+          tahap: 'analyzing',
+          bagian_saat_ini: 1,
+          total_bagian: 1,
+          pesan_status: 'Menjalankan analisis dokumen (mode simulasi)…',
+        });
+      }
       console.warn(`[llm] ${pesan} -> memakai fallback simulasi (LLM_FALLBACK_SIMULASI=true).`);
       return {
-        analisis: lengkapiAnalisis(simulasikanAnalisis(), meta, ekstraksi, req),
+        analisis: lengkapiAnalisis(simulasikanAnalisis(meta.jenis_dokumen), meta, ekstraksi, req),
         info: infoFallback(pesan),
       };
     }
 
     try {
-      const keluaran = await analisisDenganLLM(meta, ekstraksi);
+      const keluaran = await analisisDenganLLM(meta, ekstraksi, opsiFilter, onProgress);
       return {
         analisis: lengkapiAnalisis(keluaran.hasil, meta, ekstraksi, req),
         info: keluaran.info,
@@ -728,7 +774,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       const alasan = `analisis LLM gagal: ${sebab}`;
       console.warn(`[llm] ${alasan} -> memakai fallback simulasi.`);
       return {
-        analisis: lengkapiAnalisis(simulasikanAnalisis(), meta, ekstraksi, req),
+        analisis: lengkapiAnalisis(simulasikanAnalisis(meta.jenis_dokumen), meta, ekstraksi, req),
         info: infoFallback(alasan),
       };
     }
@@ -737,6 +783,11 @@ function createLlmService({ config, aiConfigService, extractorService }) {
   return {
     panggilLLM,
     analisisDokumen,
+    promptSistem,
+    normalisasiHasilLLM,
+    bagianKurangLengkap,
+    gabungHasilBagian,
+    simulasikanAnalisis,
   };
 }
 

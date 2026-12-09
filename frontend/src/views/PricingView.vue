@@ -15,7 +15,6 @@ import {
   ShieldCheck,
   Sparkles,
   UploadCloud,
-  XCircle,
 } from 'lucide-vue-next';
 import PageHeader from '@/components/PageHeader.vue';
 import ModalDialog from '@/components/ModalDialog.vue';

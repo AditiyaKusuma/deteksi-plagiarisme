@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS pengguna (
   status            TEXT NOT NULL,
   paket             TEXT NOT NULL DEFAULT 'Gratis',
   premium_berakhir  TEXT,
+  token_valid_after INTEGER NOT NULL DEFAULT 0,
+  email_verified    INTEGER NOT NULL DEFAULT 1,
   dibuat            TEXT,
   terakhir_masuk    TEXT
 );
@@ -64,7 +66,8 @@ CREATE TABLE IF NOT EXISTS hasil_analisis (
   llm_koreksi        INTEGER,
   llm_token_json     TEXT,
   llm_peringatan     TEXT,
-  corpus_json        TEXT
+  corpus_json        TEXT,
+  external_refs_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS struktur_dokumen (
@@ -164,14 +167,82 @@ CREATE TABLE IF NOT EXISTS penggunaan_kuota (
   created_at     TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS analisis_jobs (
+  id              TEXT PRIMARY KEY,
+  user_id         TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  progress        INTEGER NOT NULL DEFAULT 0,
+  tahap           TEXT,
+  pesan_status    TEXT,
+  bagian_saat_ini INTEGER,
+  total_bagian    INTEGER,
+  result_id       TEXT,
+  result_json     TEXT,
+  error_status    INTEGER,
+  error_message   TEXT,
+  error_detail    TEXT,
+  waktu_mulai     TEXT NOT NULL,
+  waktu_selesai   TEXT,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  id          TEXT PRIMARY KEY,
+  user_id     TEXT NOT NULL REFERENCES pengguna(id) ON DELETE CASCADE,
+  token_hash  TEXT NOT NULL UNIQUE,
+  expires_at  TEXT NOT NULL,
+  used_at     TEXT,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+  id          TEXT PRIMARY KEY,
+  user_id     TEXT NOT NULL REFERENCES pengguna(id) ON DELETE CASCADE,
+  token_hash  TEXT NOT NULL UNIQUE,
+  expires_at  TEXT NOT NULL,
+  used_at     TEXT,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS payment_settings (
+  id               INTEGER PRIMARY KEY CHECK (id = 1),
+  manual_aktif     INTEGER NOT NULL DEFAULT 1,
+  bank_name        TEXT,
+  bank_account     TEXT,
+  bank_holder      TEXT,
+  ewallet_info     TEXT,
+  expiry_hours     INTEGER,
+  diperbarui       TEXT,
+  diperbarui_oleh  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id           TEXT PRIMARY KEY,
+  actor_id     TEXT,
+  actor_email  TEXT,
+  aksi         TEXT NOT NULL,
+  target_type  TEXT,
+  target_id    TEXT,
+  detail_json  TEXT,
+  ip_address   TEXT,
+  created_at   TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_dokumen_user_id ON dokumen(user_id);
 CREATE INDEX IF NOT EXISTS idx_dokumen_created_at ON dokumen(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dokumen_nim ON dokumen(nim);
+CREATE INDEX IF NOT EXISTS idx_dokumen_jenis ON dokumen(jenis_dokumen);
+CREATE INDEX IF NOT EXISTS idx_hasil_klasifikasi ON hasil_analisis(klasifikasi);
 CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(exp);
 CREATE INDEX IF NOT EXISTS idx_transaksi_user_id ON transaksi_pembayaran(user_id);
 CREATE INDEX IF NOT EXISTS idx_transaksi_status ON transaksi_pembayaran(status);
 CREATE INDEX IF NOT EXISTS idx_transaksi_created_at ON transaksi_pembayaran(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_penggunaan_kuota_user_periode ON penggunaan_kuota(user_id, periode_bulan);
+CREATE INDEX IF NOT EXISTS idx_analisis_jobs_user_id ON analisis_jobs(user_id);
+CREATE INDEX IF NOT EXISTS idx_password_reset_user_id ON password_reset_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_email_verify_user_id ON email_verification_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_aksi ON audit_logs(aksi);
 `;
 
 function bacaJsonAman(jalur, bawaan) {
@@ -207,6 +278,8 @@ function toPlainUser(row) {
     status: row.status,
     paket: row.paket || 'Gratis',
     premium_berakhir: row.premium_berakhir || null,
+    token_valid_after: Number(row.token_valid_after) || 0,
+    email_verified: row.email_verified !== 0,
     dibuat: row.dibuat || null,
     terakhir_masuk: row.terakhir_masuk || null,
   };
@@ -309,11 +382,20 @@ function createDatabase(config) {
   if (!userCols.has('premium_berakhir')) {
     db.exec('ALTER TABLE pengguna ADD COLUMN premium_berakhir TEXT');
   }
+  if (!userCols.has('token_valid_after')) {
+    db.exec('ALTER TABLE pengguna ADD COLUMN token_valid_after INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!userCols.has('email_verified')) {
+    db.exec('ALTER TABLE pengguna ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1');
+  }
 
-  // Migrasi kolom corpus_json pada hasil_analisis untuk database yang sudah ada
+  // Migrasi kolom corpus_json & external_refs_json pada hasil_analisis untuk database yang sudah ada
   const hasilCols = new Set(db.prepare('PRAGMA table_info(hasil_analisis)').all().map((c) => c.name));
   if (!hasilCols.has('corpus_json')) {
     db.exec('ALTER TABLE hasil_analisis ADD COLUMN corpus_json TEXT');
+  }
+  if (!hasilCols.has('external_refs_json')) {
+    db.exec('ALTER TABLE hasil_analisis ADD COLUMN external_refs_json TEXT');
   }
 
   function withTransaction(fn) {
@@ -330,8 +412,8 @@ function createDatabase(config) {
 
   /* ---- Statements ---- */
   const stmtInsertUser = db.prepare(`
-    INSERT INTO pengguna (id, nama, nim, email, password_hash, peran, status, dibuat, terakhir_masuk)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO pengguna (id, nama, nim, email, password_hash, peran, status, email_verified, dibuat, terakhir_masuk)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtInsertUserIgnore = db.prepare(`
     INSERT OR IGNORE INTO pengguna (id, nama, nim, email, password_hash, peran, status, dibuat, terakhir_masuk)
@@ -343,32 +425,81 @@ function createDatabase(config) {
   const stmtFindUserByEmail = db.prepare('SELECT * FROM pengguna WHERE LOWER(email) = LOWER(?)');
   const stmtUpdateLastLogin = db.prepare('UPDATE pengguna SET terakhir_masuk = ? WHERE id = ?');
   const stmtUpdateUserProfile = db.prepare('UPDATE pengguna SET nama = ?, nim = ? WHERE id = ?');
-  const stmtUpdateUserPassword = db.prepare('UPDATE pengguna SET password_hash = ? WHERE id = ?');
+  const stmtUpdateUserPassword = db.prepare(
+    'UPDATE pengguna SET password_hash = ?, token_valid_after = ? WHERE id = ?',
+  );
+  const stmtSetUserEmailVerified = db.prepare('UPDATE pengguna SET email_verified = ? WHERE id = ?');
   const stmtUpdateUserStatus = db.prepare('UPDATE pengguna SET status = ? WHERE id = ?');
   const stmtUpdateUserRole = db.prepare('UPDATE pengguna SET peran = ? WHERE id = ?');
   const stmtUpdateUserSubscription = db.prepare(
     'UPDATE pengguna SET paket = ?, premium_berakhir = ? WHERE id = ?',
   );
 
-  const stmtUpsertPlan = db.prepare(`
-    INSERT INTO paket_langganan (
+  const stmtInsertPasswordReset = db.prepare(`
+    INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
+    VALUES (?, ?, ?, ?, NULL, ?)
+  `);
+  const stmtFindPasswordResetByHash = db.prepare('SELECT * FROM password_reset_tokens WHERE token_hash = ?');
+  const stmtMarkPasswordResetUsed = db.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE id = ?');
+  const stmtInvalidateUserPasswordResets = db.prepare(
+    'UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL',
+  );
+
+  const stmtInsertEmailVerify = db.prepare(`
+    INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
+    VALUES (?, ?, ?, ?, NULL, ?)
+  `);
+  const stmtFindEmailVerifyByHash = db.prepare('SELECT * FROM email_verification_tokens WHERE token_hash = ?');
+  const stmtMarkEmailVerifyUsed = db.prepare('UPDATE email_verification_tokens SET used_at = ? WHERE id = ?');
+  const stmtInvalidateUserEmailVerifies = db.prepare(
+    'UPDATE email_verification_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL',
+  );
+
+  const stmtInsertPlanIgnore = db.prepare(`
+    INSERT OR IGNORE INTO paket_langganan (
       kode, nama, deskripsi, harga, durasi_hari, kuota_bulanan, maks_ukuran_mb,
       fitur_json, unggulan, urutan, aktif
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(kode) DO UPDATE SET
-      nama = excluded.nama,
-      deskripsi = excluded.deskripsi,
-      harga = excluded.harga,
-      durasi_hari = excluded.durasi_hari,
-      kuota_bulanan = excluded.kuota_bulanan,
-      maks_ukuran_mb = excluded.maks_ukuran_mb,
-      fitur_json = excluded.fitur_json,
-      unggulan = excluded.unggulan,
-      urutan = excluded.urutan,
-      aktif = excluded.aktif
+  `);
+  const stmtUpdatePlan = db.prepare(`
+    UPDATE paket_langganan
+    SET nama = ?, deskripsi = ?, harga = ?, durasi_hari = ?, kuota_bulanan = ?,
+        maks_ukuran_mb = ?, fitur_json = ?, unggulan = ?, aktif = ?
+    WHERE kode = ?
   `);
   const stmtListPlans = db.prepare('SELECT * FROM paket_langganan WHERE aktif = 1 ORDER BY urutan ASC');
+  const stmtListAllPlans = db.prepare('SELECT * FROM paket_langganan ORDER BY urutan ASC');
   const stmtFindPlanByKode = db.prepare('SELECT * FROM paket_langganan WHERE kode = ?');
+
+  const stmtGetPaymentSettings = db.prepare('SELECT * FROM payment_settings WHERE id = 1');
+  const stmtUpsertPaymentSettings = db.prepare(`
+    INSERT INTO payment_settings (
+      id, manual_aktif, bank_name, bank_account, bank_holder, ewallet_info,
+      expiry_hours, diperbarui, diperbarui_oleh
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      manual_aktif = excluded.manual_aktif,
+      bank_name = excluded.bank_name,
+      bank_account = excluded.bank_account,
+      bank_holder = excluded.bank_holder,
+      ewallet_info = excluded.ewallet_info,
+      expiry_hours = excluded.expiry_hours,
+      diperbarui = excluded.diperbarui,
+      diperbarui_oleh = excluded.diperbarui_oleh
+  `);
+
+  const stmtInsertAuditLog = db.prepare(`
+    INSERT INTO audit_logs (
+      id, actor_id, actor_email, aksi, target_type, target_id, detail_json, ip_address, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtListAuditActions = db.prepare('SELECT DISTINCT aksi FROM audit_logs ORDER BY aksi ASC');
+  const stmtSelectDokumenTextById = db.prepare(`
+    SELECT d.id, dt.teks_lengkap, dt.jumlah_kata, d.teks_cuplikan, d.teks_kata
+    FROM dokumen d
+    LEFT JOIN dokumen_teks dt ON dt.dokumen_id = d.id
+    WHERE LOWER(d.id) = LOWER(?)
+  `);
 
   const stmtInsertTx = db.prepare(`
     INSERT INTO transaksi_pembayaran (
@@ -417,6 +548,47 @@ function createDatabase(config) {
         dibayar_pada = COALESCE(?, dibayar_pada), updated_at = ?
     WHERE id = ?
   `);
+  // Hanya transaksi 'pending' tanpa bukti bayar yang otomatis ditandai 'expired' saat lewat kadaluarsa_pada,
+  // sehingga transaksi 'waiting_verification' yang sudah memiliki bukti tidak hangus mendadak.
+  const stmtExpireOverdueTxAll = db.prepare(`
+    UPDATE transaksi_pembayaran
+    SET status = 'expired', updated_at = ?
+    WHERE status = 'pending'
+      AND bukti_tersimpan IS NULL
+      AND kadaluarsa_pada IS NOT NULL
+      AND kadaluarsa_pada != ''
+      AND julianday(kadaluarsa_pada) <= julianday(?)
+  `);
+  const stmtExpireOverdueTxByUser = db.prepare(`
+    UPDATE transaksi_pembayaran
+    SET status = 'expired', updated_at = ?
+    WHERE user_id = ?
+      AND status = 'pending'
+      AND bukti_tersimpan IS NULL
+      AND kadaluarsa_pada IS NOT NULL
+      AND kadaluarsa_pada != ''
+      AND julianday(kadaluarsa_pada) <= julianday(?)
+  `);
+  const stmtExpireOverdueTxById = db.prepare(`
+    UPDATE transaksi_pembayaran
+    SET status = 'expired', updated_at = ?
+    WHERE LOWER(id) = LOWER(?)
+      AND status = 'pending'
+      AND bukti_tersimpan IS NULL
+      AND kadaluarsa_pada IS NOT NULL
+      AND kadaluarsa_pada != ''
+      AND julianday(kadaluarsa_pada) <= julianday(?)
+  `);
+  const stmtFindActivePendingTx = db.prepare(`
+    SELECT t.*, u.nama AS user_nama, u.email AS user_email, u.nim AS user_nim
+    FROM transaksi_pembayaran t
+    LEFT JOIN pengguna u ON u.id = t.user_id
+    WHERE t.user_id = ?
+      AND t.paket_kode = ?
+      AND t.status = 'pending'
+    ORDER BY t.created_at DESC
+    LIMIT 1
+  `);
 
   const stmtInsertQuotaUsage = db.prepare(`
     INSERT INTO penggunaan_kuota (user_id, dokumen_id, periode_bulan, created_at)
@@ -427,6 +599,39 @@ function createDatabase(config) {
     FROM penggunaan_kuota
     WHERE user_id = ? AND periode_bulan = ?
   `);
+
+  const stmtInsertJob = db.prepare(`
+    INSERT INTO analisis_jobs (
+      id, user_id, status, progress, tahap, pesan_status,
+      bagian_saat_ini, total_bagian, result_id, result_json,
+      error_status, error_message, error_detail,
+      waktu_mulai, waktu_selesai, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtFindJobById = db.prepare('SELECT * FROM analisis_jobs WHERE LOWER(id) = LOWER(?)');
+  const stmtUpdateJob = db.prepare(`
+    UPDATE analisis_jobs
+    SET status = COALESCE(?, status),
+        progress = COALESCE(?, progress),
+        tahap = COALESCE(?, tahap),
+        pesan_status = COALESCE(?, pesan_status),
+        bagian_saat_ini = COALESCE(?, bagian_saat_ini),
+        total_bagian = COALESCE(?, total_bagian),
+        result_id = COALESCE(?, result_id),
+        result_json = COALESCE(?, result_json),
+        error_status = COALESCE(?, error_status),
+        error_message = COALESCE(?, error_message),
+        error_detail = COALESCE(?, error_detail),
+        waktu_selesai = COALESCE(?, waktu_selesai),
+        updated_at = ?
+    WHERE id = ?
+  `);
+  const stmtPruneOldJobs = db.prepare(`
+    DELETE FROM analisis_jobs
+    WHERE status IN ('completed', 'failed') AND updated_at < ?
+  `);
+
+  let corpusVersion = 0;
 
   const stmtRevokeToken = db.prepare('INSERT OR REPLACE INTO revoked_tokens (token_hash, exp) VALUES (?, ?)');
   const stmtIsTokenRevoked = db.prepare('SELECT 1 AS ada FROM revoked_tokens WHERE token_hash = ? AND exp >= ?');
@@ -447,8 +652,8 @@ function createDatabase(config) {
       dokumen_id, skor, klasifikasi, analysis_engine,
       llm_mode, llm_model, llm_endpoint_host, llm_json_mode,
       llm_percobaan, llm_durasi_ms, llm_kata_terkirim, llm_dipotong,
-      llm_bagian, llm_koreksi, llm_token_json, llm_peringatan, corpus_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      llm_bagian, llm_koreksi, llm_token_json, llm_peringatan, corpus_json, external_refs_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const stmtInsertStruktur = db.prepare(`
@@ -470,7 +675,8 @@ function createDatabase(config) {
     SELECT d.*, h.skor, h.klasifikasi, h.analysis_engine,
            h.llm_mode, h.llm_model, h.llm_endpoint_host, h.llm_json_mode,
            h.llm_percobaan, h.llm_durasi_ms, h.llm_kata_terkirim, h.llm_dipotong,
-           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan, h.corpus_json
+           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan, h.corpus_json,
+           h.external_refs_json
     FROM dokumen d
     LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
     ORDER BY d.created_at DESC
@@ -480,7 +686,8 @@ function createDatabase(config) {
     SELECT d.*, h.skor, h.klasifikasi, h.analysis_engine,
            h.llm_mode, h.llm_model, h.llm_endpoint_host, h.llm_json_mode,
            h.llm_percobaan, h.llm_durasi_ms, h.llm_kata_terkirim, h.llm_dipotong,
-           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan, h.corpus_json
+           h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan, h.corpus_json,
+           h.external_refs_json
     FROM dokumen d
     LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
     WHERE LOWER(d.id) = LOWER(?)
@@ -563,16 +770,22 @@ function createDatabase(config) {
       source_reference: p.source_reference === undefined ? null : p.source_reference,
     }));
 
+    const corpus_similarity = parseJsonOrNull(row.corpus_json);
+    const external_references = parseJsonOrNull(row.external_refs_json);
+
     return {
       status: 'success',
       id: row.id,
       created_at: row.created_at,
+      riwayat_tersimpan: true,
       overall_similarity_score: typeof row.skor === 'number' ? row.skor : 0,
       classification_level: row.klasifikasi || 'Rendah',
       analysis_engine: row.analysis_engine || null,
       structure_analysis,
       flagged_passages,
-      corpus_similarity: parseJsonOrNull(row.corpus_json),
+      corpus_similarity,
+      filter_pengecualian: corpus_similarity?.filter_pengecualian || null,
+      external_references,
       document_metadata: {
         user_id: row.user_id || null,
         user_email: row.user_email || null,
@@ -665,6 +878,7 @@ function createDatabase(config) {
       llm.token ? JSON.stringify(llm.token) : null,
       llm.peringatan || null,
       rekaman.corpus_similarity ? JSON.stringify(rekaman.corpus_similarity) : null,
+      rekaman.external_references ? JSON.stringify(rekaman.external_references) : null,
     );
 
     const struktur = rekaman.structure_analysis || {};
@@ -720,26 +934,32 @@ function createDatabase(config) {
     const userCount = Number(stmtCountUsers.get().total || 0);
     if (userCount === 0) {
       const sekarang = new Date().toISOString();
+      const adminEmail = String(config.SEED_ADMIN_EMAIL || 'admin@example.com').trim().toLowerCase();
+      const adminPassword = String(config.SEED_ADMIN_PASSWORD || 'admin123');
       withTransaction(() => {
-        stmtInsertUser.run(
-          buatIdPengguna(),
-          'Aditiya Kusuma',
-          '11241002',
-          'aditiya@example.com',
-          hashPassword('aditiya123'),
-          config.PERAN_MAHASISWA,
-          config.STATUS_AKTIF,
-          sekarang,
-          null,
-        );
+        if (config.SEED_DEMO_USERS !== false) {
+          stmtInsertUser.run(
+            buatIdPengguna(),
+            'Aditiya Kusuma',
+            '11241002',
+            'aditiya@example.com',
+            hashPassword('aditiya123'),
+            config.PERAN_MAHASISWA,
+            config.STATUS_AKTIF,
+            1,
+            sekarang,
+            null,
+          );
+        }
         stmtInsertUser.run(
           buatIdPengguna(),
           'Administrator Sistem',
           null,
-          'admin@example.com',
-          hashPassword('admin123'),
+          adminEmail,
+          hashPassword(adminPassword),
           config.PERAN_ADMIN,
           config.STATUS_AKTIF,
+          1,
           sekarang,
           null,
         );
@@ -830,7 +1050,7 @@ function createDatabase(config) {
     ];
     withTransaction(() => {
       for (const p of defaultPlans) {
-        stmtUpsertPlan.run(
+        stmtInsertPlanIgnore.run(
           p.kode,
           p.nama,
           p.deskripsi,
@@ -876,6 +1096,7 @@ function createDatabase(config) {
       user.password_hash,
       user.peran,
       user.status,
+      user.email_verified === false ? 0 : 1,
       user.dibuat,
       user.terakhir_masuk || null,
     );
@@ -891,9 +1112,54 @@ function createDatabase(config) {
     return findUserById(id);
   }
 
-  function updateUserPassword(id, passwordHash) {
-    stmtUpdateUserPassword.run(passwordHash, id);
+  function updateUserPassword(id, passwordHash, tokenValidAfter = null) {
+    const existing = findUserById(id);
+    const validAfter = tokenValidAfter !== null
+      ? Number(tokenValidAfter)
+      : Math.max(Date.now(), Number(existing?.token_valid_after) || 0) + 1;
+    stmtUpdateUserPassword.run(passwordHash, validAfter, id);
     return findUserById(id);
+  }
+
+  function setUserEmailVerified(id, verified = true) {
+    stmtSetUserEmailVerified.run(verified ? 1 : 0, id);
+    return findUserById(id);
+  }
+
+  function createPasswordResetToken({ id, user_id, token_hash, expires_at, created_at }) {
+    const now = created_at || new Date().toISOString();
+    withTransaction(() => {
+      stmtInvalidateUserPasswordResets.run(now, String(user_id));
+      stmtInsertPasswordReset.run(id, String(user_id), token_hash, expires_at, now);
+    });
+    return findPasswordResetTokenByHash(token_hash);
+  }
+
+  function findPasswordResetTokenByHash(tokenHash) {
+    if (!tokenHash) return null;
+    return stmtFindPasswordResetByHash.get(String(tokenHash)) || null;
+  }
+
+  function markPasswordResetTokenUsed(id, usedAt = new Date().toISOString()) {
+    stmtMarkPasswordResetUsed.run(usedAt, id);
+  }
+
+  function createEmailVerificationToken({ id, user_id, token_hash, expires_at, created_at }) {
+    const now = created_at || new Date().toISOString();
+    withTransaction(() => {
+      stmtInvalidateUserEmailVerifies.run(now, String(user_id));
+      stmtInsertEmailVerify.run(id, String(user_id), token_hash, expires_at, now);
+    });
+    return findEmailVerificationTokenByHash(token_hash);
+  }
+
+  function findEmailVerificationTokenByHash(tokenHash) {
+    if (!tokenHash) return null;
+    return stmtFindEmailVerifyByHash.get(String(tokenHash)) || null;
+  }
+
+  function markEmailVerificationTokenUsed(id, usedAt = new Date().toISOString()) {
+    stmtMarkEmailVerifyUsed.run(usedAt, id);
   }
 
   function updateUserStatus(id, status) {
@@ -915,9 +1181,164 @@ function createDatabase(config) {
     return stmtListPlans.all().map(toPlainPlan);
   }
 
+  function listAllPlans() {
+    return stmtListAllPlans.all().map(toPlainPlan);
+  }
+
   function findPlanByKode(kode) {
     if (!kode) return null;
     return toPlainPlan(stmtFindPlanByKode.get(String(kode).trim()));
+  }
+
+  function updatePlan(kode, fields) {
+    stmtUpdatePlan.run(
+      fields.nama,
+      fields.deskripsi ?? '',
+      fields.harga,
+      fields.durasi_hari,
+      fields.kuota_bulanan ?? null,
+      fields.maks_ukuran_mb,
+      JSON.stringify(Array.isArray(fields.fitur) ? fields.fitur : []),
+      fields.unggulan ? 1 : 0,
+      fields.aktif ? 1 : 0,
+      String(kode).trim(),
+    );
+    return findPlanByKode(kode);
+  }
+
+  function getPaymentSettings() {
+    const row = stmtGetPaymentSettings.get();
+    if (!row) return null;
+    return {
+      manual_aktif: row.manual_aktif !== 0,
+      bank_name: row.bank_name || '',
+      bank_account: row.bank_account || '',
+      bank_holder: row.bank_holder || '',
+      ewallet_info: row.ewallet_info || '',
+      expiry_hours: row.expiry_hours != null ? Number(row.expiry_hours) : null,
+      diperbarui: row.diperbarui || null,
+      diperbarui_oleh: row.diperbarui_oleh || null,
+    };
+  }
+
+  function savePaymentSettings(settings) {
+    stmtUpsertPaymentSettings.run(
+      settings.manual_aktif === false ? 0 : 1,
+      settings.bank_name || '',
+      settings.bank_account || '',
+      settings.bank_holder || '',
+      settings.ewallet_info || '',
+      settings.expiry_hours ?? null,
+      settings.diperbarui || new Date().toISOString(),
+      settings.diperbarui_oleh || null,
+    );
+    return getPaymentSettings();
+  }
+
+  function createAuditLog({
+    id,
+    actor_id = null,
+    actor_email = null,
+    aksi,
+    target_type = null,
+    target_id = null,
+    detail = null,
+    ip_address = null,
+    created_at = new Date().toISOString(),
+  }) {
+    stmtInsertAuditLog.run(
+      id,
+      actor_id,
+      actor_email,
+      String(aksi),
+      target_type,
+      target_id,
+      detail ? JSON.stringify(detail) : null,
+      ip_address,
+      created_at,
+    );
+    return {
+      id,
+      actor_id,
+      actor_email,
+      aksi: String(aksi),
+      target_type,
+      target_id,
+      detail,
+      ip_address,
+      created_at,
+    };
+  }
+
+  function queryAuditLogs(query = {}) {
+    const aksi      = ambilField(query, 'aksi', 'action');
+    const kataKunci = ambilField(query, 'q').toLowerCase();
+    const limit     = Math.min(Math.max(parseInt(query.limit, 10) || 25, 1), 200);
+    const offset    = Math.max(parseInt(query.offset, 10) || 0, 0);
+
+    const conditions = [];
+    const params = [];
+
+    if (aksi) {
+      conditions.push('UPPER(aksi) = UPPER(?)');
+      params.push(aksi);
+    }
+    if (kataKunci) {
+      const pola = `%${kataKunci}%`;
+      conditions.push(
+        "(LOWER(COALESCE(actor_email, '')) LIKE ? OR LOWER(COALESCE(aksi, '')) LIKE ? "
+        + "OR LOWER(COALESCE(target_type, '')) LIKE ? OR LOWER(COALESCE(target_id, '')) LIKE ? "
+        + "OR LOWER(COALESCE(detail_json, '')) LIKE ?)",
+      );
+      params.push(pola, pola, pola, pola, pola);
+    }
+
+    const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const countRow = db.prepare(`SELECT COUNT(*) AS total FROM audit_logs ${whereSql}`).get(...params);
+    const total = Number(countRow?.total || 0);
+
+    const rows = db.prepare(`
+      SELECT *
+      FROM audit_logs
+      ${whereSql}
+      ORDER BY created_at DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
+    const aksiTersedia = stmtListAuditActions.all().map((r) => r.aksi);
+
+    return {
+      total,
+      limit,
+      offset,
+      aksi_tersedia: aksiTersedia,
+      data: rows.map((r) => ({
+        id: r.id,
+        actor_id: r.actor_id || null,
+        actor_email: r.actor_email || null,
+        aksi: r.aksi,
+        target_type: r.target_type || null,
+        target_id: r.target_id || null,
+        detail: parseJsonOrNull(r.detail_json),
+        ip_address: r.ip_address || null,
+        created_at: r.created_at,
+      })),
+    };
+  }
+
+  function findResultTextById(id) {
+    const kunci = String(id || '').trim();
+    if (!kunci) return null;
+    const row = stmtSelectDokumenTextById.get(kunci);
+    if (!row) return null;
+    const lengkap = row.teks_lengkap && String(row.teks_lengkap).trim().length > 0;
+    return {
+      id: row.id,
+      teks_lengkap: lengkap ? String(row.teks_lengkap) : String(row.teks_cuplikan || ''),
+      teks_penuh_tersedia: Boolean(lengkap),
+      jumlah_kata: row.jumlah_kata ?? row.teks_kata ?? null,
+    };
   }
 
   function createTransaction(tx) {
@@ -1016,6 +1437,24 @@ function createDatabase(config) {
     return findTransactionById(id);
   }
 
+  function expireOverdueTransactions({ nowIso = new Date().toISOString(), userId = null, txId = null } = {}) {
+    if (txId) {
+      const info = stmtExpireOverdueTxById.run(nowIso, String(txId).trim(), nowIso);
+      return Number(info.changes || 0);
+    }
+    if (userId) {
+      const info = stmtExpireOverdueTxByUser.run(nowIso, String(userId), nowIso);
+      return Number(info.changes || 0);
+    }
+    const info = stmtExpireOverdueTxAll.run(nowIso, nowIso);
+    return Number(info.changes || 0);
+  }
+
+  function findActivePendingTransaction(userId, paketKode) {
+    if (!userId || !paketKode) return null;
+    return toPlainTransaction(stmtFindActivePendingTx.get(String(userId), String(paketKode).trim().toLowerCase()));
+  }
+
   function recordQuotaUsage(userId, dokumenId, periodeBulan, isoTime = new Date().toISOString()) {
     if (!userId) return;
     stmtInsertQuotaUsage.run(String(userId), dokumenId || null, String(periodeBulan), isoTime);
@@ -1080,6 +1519,7 @@ function createDatabase(config) {
     withTransaction(() => {
       insertResultRaw(rekaman);
     });
+    corpusVersion += 1;
     return rekaman;
   }
 
@@ -1087,7 +1527,92 @@ function createDatabase(config) {
     const existing = findResultById(id);
     if (!existing) return null;
     stmtDeleteDokumen.run(existing.id);
+    corpusVersion += 1;
     return existing;
+  }
+
+  function getCorpusVersion() {
+    return corpusVersion;
+  }
+
+  function toPlainJob(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      user_id: row.user_id,
+      status: row.status,
+      progress: Number(row.progress) || 0,
+      tahap: row.tahap || row.status,
+      pesan_status: row.pesan_status || '',
+      bagian_saat_ini: row.bagian_saat_ini ?? null,
+      total_bagian: row.total_bagian ?? null,
+      result_id: row.result_id || null,
+      result: parseJsonOrNull(row.result_json),
+      error: row.error_message
+        ? {
+            status: row.error_status || 500,
+            message: row.error_message,
+            detail: parseJsonOrNull(row.error_detail),
+          }
+        : null,
+      waktu_mulai: row.waktu_mulai,
+      waktu_selesai: row.waktu_selesai || null,
+      updated_at: row.updated_at,
+    };
+  }
+
+  function createJob(job) {
+    // Bersihkan job selesai/gagal yang lebih lama dari 24 jam
+    const cutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    stmtPruneOldJobs.run(cutoff);
+
+    const now = job.waktu_mulai || new Date().toISOString();
+    stmtInsertJob.run(
+      job.id,
+      String(job.user_id),
+      job.status || 'queued',
+      job.progress ?? 0,
+      job.tahap || job.status || 'queued',
+      job.pesan_status || null,
+      job.bagian_saat_ini ?? null,
+      job.total_bagian ?? null,
+      job.result_id || null,
+      job.result ? JSON.stringify(job.result) : null,
+      job.error_status ?? null,
+      job.error_message || null,
+      job.error_detail ? JSON.stringify(job.error_detail) : null,
+      now,
+      job.waktu_selesai || null,
+      now,
+    );
+    return findJobById(job.id);
+  }
+
+  function findJobById(id) {
+    const kunci = String(id || '').trim();
+    if (!kunci) return null;
+    return toPlainJob(stmtFindJobById.get(kunci));
+  }
+
+  function updateJob(id, patch = {}) {
+    const now = patch.updated_at || new Date().toISOString();
+    stmtUpdateJob.run(
+      patch.status ?? null,
+      patch.progress ?? null,
+      patch.tahap ?? null,
+      patch.pesan_status ?? null,
+      patch.bagian_saat_ini ?? null,
+      patch.total_bagian ?? null,
+      patch.result_id ?? null,
+      patch.result !== undefined ? (patch.result ? JSON.stringify(patch.result) : null) : null,
+      patch.error_status ?? null,
+      patch.error_message ?? null,
+      patch.error_detail !== undefined ? (patch.error_detail ? JSON.stringify(patch.error_detail) : null) : null,
+      patch.waktu_selesai ?? null,
+      now,
+      id,
+    );
+    return findJobById(id);
   }
 
   function listCorpusDocuments(excludeDokumenId = null) {
@@ -1106,53 +1631,442 @@ function createDatabase(config) {
     }));
   }
 
-  /**
-   * Filter & paging konsisten untuk /api/history, /api/results, dan /api/admin/histories.
-   * Isolasi data diterapkan ketat: pengguna non-admin hanya dapat melihat miliknya sendiri,
-   * namun tetap bisa memakai semua filter (klasifikasi, q, dari, sampai, limit, offset).
-   */
-  function queryResults(query = {}, pengguna = null) {
+  function buildResultsWhereClause(query = {}, pengguna = null) {
     const nim         = ambilField(query, 'nim');
     const klasifikasi = ambilField(query, 'classification_level', 'klasifikasi');
+    const jenis       = ambilField(query, 'jenis_dokumen', 'jenis');
     const kataKunci   = ambilField(query, 'q').toLowerCase();
     const dari        = ambilField(query, 'dari', 'tanggal_dari');
     const sampai      = ambilField(query, 'sampai', 'tanggal_sampai');
-    const limit       = Math.min(Math.max(parseInt(query.limit, 10) || 50, 1), 200);
-    const offset      = Math.max(parseInt(query.offset, 10) || 0, 0);
 
-    let data = listResults();
+    const conditions = [];
+    const params = [];
 
     if (pengguna && pengguna.peran !== config.PERAN_ADMIN) {
-      const pemilik = pengguna.id;
-      data = data.filter((r) => r.document_metadata && r.document_metadata.user_id === pemilik);
+      conditions.push('d.user_id = ?');
+      params.push(String(pengguna.id));
     }
-
     if (nim) {
-      data = data.filter((r) => r.document_metadata && r.document_metadata.nim === nim);
+      conditions.push('d.nim = ?');
+      params.push(nim);
+    }
+    if (jenis) {
+      conditions.push("LOWER(COALESCE(d.jenis_dokumen, '')) LIKE ?");
+      params.push(`%${jenis.toLowerCase()}%`);
     }
     if (klasifikasi) {
-      data = data.filter((r) => (r.classification_level || '').toLowerCase() === klasifikasi.toLowerCase());
+      conditions.push("LOWER(COALESCE(h.klasifikasi, '')) = LOWER(?)");
+      params.push(klasifikasi);
     }
     if (dari) {
-      data = data.filter((r) => String(r.created_at || '') >= dari);
+      conditions.push('d.created_at >= ?');
+      params.push(dari);
     }
     if (sampai) {
       const batas = /^\d{4}-\d{2}-\d{2}$/.test(sampai) ? `${sampai}T23:59:59.999Z` : sampai;
-      data = data.filter((r) => String(r.created_at || '') <= batas);
+      conditions.push('d.created_at <= ?');
+      params.push(batas);
     }
     if (kataKunci) {
-      data = data.filter((r) => {
-        const meta = r.document_metadata || {};
-        return [meta.judul, meta.nama, meta.nim, meta.jenis_dokumen]
-          .some((nilai) => String(nilai || '').toLowerCase().includes(kataKunci));
-      });
+      const pola = `%${kataKunci}%`;
+      conditions.push(
+        "(LOWER(COALESCE(d.judul, '')) LIKE ? OR LOWER(COALESCE(d.nama, '')) LIKE ? "
+        + "OR LOWER(COALESCE(d.nim, '')) LIKE ? OR LOWER(COALESCE(d.jenis_dokumen, '')) LIKE ? "
+        + "OR LOWER(COALESCE(d.berkas_nama_asli, '')) LIKE ?)",
+      );
+      params.push(pola, pola, pola, pola, pola);
     }
 
+    const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    return { whereSql, params };
+  }
+
+  function hydratePageRows(rows) {
+    if (!rows.length) return [];
+    const ids = rows.map((r) => r.id);
+    const placeholders = ids.map(() => '?').join(', ');
+
+    const strukturMap = new Map();
+    const strukturRows = db.prepare(
+      `SELECT dokumen_id, bagian, terdeteksi FROM struktur_dokumen WHERE dokumen_id IN (${placeholders})`,
+    ).all(...ids);
+    for (const s of strukturRows) {
+      const list = strukturMap.get(s.dokumen_id) || [];
+      list.push(s);
+      strukturMap.set(s.dokumen_id, list);
+    }
+
+    const passageMap = new Map();
+    const passageRows = db.prepare(
+      `SELECT dokumen_id, teks, similarity_percentage, source_reference
+       FROM flagged_passages
+       WHERE dokumen_id IN (${placeholders})
+       ORDER BY dokumen_id, urutan ASC`,
+    ).all(...ids);
+    for (const p of passageRows) {
+      const list = passageMap.get(p.dokumen_id) || [];
+      list.push(p);
+      passageMap.set(p.dokumen_id, list);
+    }
+
+    return rows.map((row) => hydrateRecord(
+      row,
+      strukturMap.get(row.id) || [],
+      passageMap.get(row.id) || [],
+    ));
+  }
+
+  /**
+   * Filter, sort & paging langsung di SQLite (tanpa full-table load ke RAM).
+   * Isolasi data diterapkan ketat: pengguna non-admin hanya dapat melihat miliknya sendiri.
+   */
+  function queryResults(query = {}, pengguna = null) {
+    const limit  = Math.min(Math.max(parseInt(query.limit, 10) || 50, 1), 200);
+    const offset = Math.max(parseInt(query.offset, 10) || 0, 0);
+    const urut   = ambilField(query, 'urut', 'sort').toLowerCase();
+
+    let orderSql = 'ORDER BY d.created_at DESC';
+    if (urut === 'lama' || urut === 'terlama') {
+      orderSql = 'ORDER BY d.created_at ASC';
+    } else if (urut === 'skor-desc') {
+      orderSql = 'ORDER BY COALESCE(h.skor, -1) DESC, d.created_at DESC';
+    } else if (urut === 'skor-asc') {
+      orderSql = 'ORDER BY COALESCE(h.skor, 999) ASC, d.created_at DESC';
+    }
+
+    const { whereSql, params } = buildResultsWhereClause(query, pengguna);
+
+    const countRow = db.prepare(`
+      SELECT COUNT(*) AS total
+      FROM dokumen d
+      LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+      ${whereSql}
+    `).get(...params);
+    const total = Number(countRow?.total || 0);
+
+    const rows = db.prepare(`
+      SELECT d.*, h.skor, h.klasifikasi, h.analysis_engine,
+             h.llm_mode, h.llm_model, h.llm_endpoint_host, h.llm_json_mode,
+             h.llm_percobaan, h.llm_durasi_ms, h.llm_kata_terkirim, h.llm_dipotong,
+             h.llm_bagian, h.llm_koreksi, h.llm_token_json, h.llm_peringatan, h.corpus_json,
+             h.external_refs_json
+      FROM dokumen d
+      LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+      ${whereSql}
+      ${orderSql}
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
     return {
-      total: data.length,
+      total,
       limit,
       offset,
-      data: data.slice(offset, offset + limit),
+      data: hydratePageRows(rows),
+    };
+  }
+
+  /**
+   * Agregasi ringkasan klasifikasi & rata-rata skor langsung di SQLite.
+   */
+  function getHistorySummary(query = {}, pengguna = null) {
+    const { whereSql, params } = buildResultsWhereClause(query, pengguna);
+    const row = db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        COUNT(DISTINCT d.judul) AS dokumen_unik,
+        SUM(CASE WHEN h.klasifikasi = 'Tinggi' THEN 1 ELSE 0 END) AS tinggi,
+        SUM(CASE WHEN h.klasifikasi = 'Sedang' THEN 1 ELSE 0 END) AS sedang,
+        SUM(CASE WHEN h.klasifikasi = 'Rendah' THEN 1 ELSE 0 END) AS rendah,
+        AVG(CASE WHEN h.skor IS NOT NULL THEN h.skor END) AS avg_skor
+      FROM dokumen d
+      LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+      ${whereSql}
+    `).get(...params);
+
+    const avgSkor = row && row.avg_skor !== null && row.avg_skor !== undefined
+      ? Math.round(Number(row.avg_skor))
+      : null;
+
+    return {
+      total: Number(row?.total || 0),
+      dokumen_unik: Number(row?.dokumen_unik || 0),
+      ringkasan_klasifikasi: {
+        Tinggi: Number(row?.tinggi || 0),
+        Sedang: Number(row?.sedang || 0),
+        Rendah: Number(row?.rendah || 0),
+      },
+      rata_rata_skor: avgSkor,
+    };
+  }
+
+  /**
+   * Agregasi aktivitas dokumen per pengguna di SQLite.
+   */
+  function getUserActivityStats() {
+    return db.prepare(`
+      SELECT
+        d.user_id,
+        d.nim,
+        COUNT(*) AS jumlah_dokumen,
+        SUM(CASE WHEN h.skor IS NOT NULL THEN 1 ELSE 0 END) AS jumlah_pemeriksaan,
+        AVG(CASE WHEN h.skor IS NOT NULL THEN h.skor END) AS rata_rata_skor,
+        MAX(d.created_at) AS terakhir_memeriksa
+      FROM dokumen d
+      LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+      GROUP BY d.user_id, d.nim
+    `).all().map((r) => ({
+      user_id: r.user_id || null,
+      nim: r.nim || null,
+      jumlah_dokumen: Number(r.jumlah_dokumen || 0),
+      jumlah_pemeriksaan: Number(r.jumlah_pemeriksaan || 0),
+      rata_rata_skor: r.rata_rata_skor !== null && r.rata_rata_skor !== undefined
+        ? Math.round(Number(r.rata_rata_skor))
+        : null,
+      terakhir_memeriksa: r.terakhir_memeriksa || null,
+    }));
+  }
+
+  /**
+   * Query & agregasi dokumen untuk Panel Admin langsung di SQLite.
+   */
+  function queryAdminDocuments(query = {}) {
+    const kataKunci = ambilField(query, 'q').toLowerCase();
+    const nim       = ambilField(query, 'nim');
+    const jenis     = ambilField(query, 'jenis_dokumen', 'jenis').toLowerCase();
+    const status    = ambilField(query, 'status').toLowerCase();
+    const limit     = Math.min(Math.max(parseInt(query.limit, 10) || 50, 1), 200);
+    const offset    = Math.max(parseInt(query.offset, 10) || 0, 0);
+
+    const conditions = [];
+    const params = [];
+
+    if (nim) {
+      conditions.push('d.nim = ?');
+      params.push(nim);
+    }
+    if (jenis) {
+      conditions.push("LOWER(COALESCE(d.jenis_dokumen, '')) LIKE ?");
+      params.push(`%${jenis}%`);
+    }
+    if (status === 'diperiksa') {
+      conditions.push('h.skor IS NOT NULL');
+    } else if (status === 'belum') {
+      conditions.push('h.skor IS NULL');
+    }
+    if (kataKunci) {
+      const pola = `%${kataKunci}%`;
+      conditions.push(
+        "(LOWER(COALESCE(d.judul, '')) LIKE ? OR LOWER(COALESCE(d.nama, '')) LIKE ? "
+        + "OR LOWER(COALESCE(d.nim, '')) LIKE ? OR LOWER(COALESCE(d.jenis_dokumen, '')) LIKE ? "
+        + "OR LOWER(COALESCE(d.berkas_nama_asli, '')) LIKE ?)",
+      );
+      params.push(pola, pola, pola, pola, pola);
+    }
+
+    const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const agg = db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(COALESCE(d.berkas_ukuran_byte, 0)), 0) AS total_bytes,
+        SUM(CASE WHEN h.skor IS NOT NULL THEN 1 ELSE 0 END) AS diperiksa,
+        SUM(CASE WHEN h.skor IS NULL THEN 1 ELSE 0 END) AS belum_diperiksa,
+        AVG(CASE WHEN h.skor IS NOT NULL THEN h.skor END) AS avg_skor
+      FROM dokumen d
+      LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+      ${whereSql}
+    `).get(...params);
+
+    const rows = db.prepare(`
+      SELECT
+        d.id, d.nim, d.nama, d.judul, d.jenis_dokumen, d.created_at,
+        d.berkas_nama_asli, d.berkas_ekstensi, d.berkas_mime, d.berkas_ukuran, d.berkas_ukuran_byte,
+        h.skor, h.klasifikasi, h.analysis_engine,
+        COALESCE(fp.jumlah_temuan, 0) AS jumlah_temuan
+      FROM dokumen d
+      LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+      LEFT JOIN (
+        SELECT dokumen_id, COUNT(*) AS jumlah_temuan
+        FROM flagged_passages
+        GROUP BY dokumen_id
+      ) fp ON fp.dokumen_id = d.id
+      ${whereSql}
+      ORDER BY d.created_at DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
+    const data = rows.map((r) => ({
+      id: r.id || null,
+      nim: r.nim || null,
+      nama: r.nama || null,
+      judul: r.judul || null,
+      jenis_dokumen: r.jenis_dokumen || null,
+      berkas: {
+        nama_asli: r.berkas_nama_asli || null,
+        ekstensi: r.berkas_ekstensi || null,
+        mime_type: r.berkas_mime || null,
+        ukuran: r.berkas_ukuran || null,
+        ukuran_byte: typeof r.berkas_ukuran_byte === 'number' ? r.berkas_ukuran_byte : null,
+      },
+      skor: typeof r.skor === 'number' ? r.skor : null,
+      klasifikasi: r.klasifikasi || null,
+      jumlah_temuan: Number(r.jumlah_temuan || 0),
+      diunggah_pada: r.created_at || null,
+      diperiksa: typeof r.skor === 'number',
+      analysis_engine: r.analysis_engine || null,
+    }));
+
+    return {
+      total: Number(agg?.total || 0),
+      limit,
+      offset,
+      jumlah_byte_total: Number(agg?.total_bytes || 0),
+      ringkasan: {
+        diperiksa: Number(agg?.diperiksa || 0),
+        belum_diperiksa: Number(agg?.belum_diperiksa || 0),
+        rata_rata_skor: agg && agg.avg_skor !== null && agg.avg_skor !== undefined
+          ? Math.round(Number(agg.avg_skor))
+          : null,
+      },
+      data,
+    };
+  }
+
+  /**
+   * Query, agregasi aktivitas & pagination pengguna untuk Panel Admin langsung di SQLite.
+   */
+  function queryAdminUsers(query = {}, nowIso = new Date().toISOString()) {
+    const kataKunci = ambilField(query, 'q').toLowerCase();
+    const peran     = ambilField(query, 'peran', 'role');
+    const status    = ambilField(query, 'status');
+    const urut      = ambilField(query, 'urut', 'sort').toLowerCase();
+    const limit     = Math.min(Math.max(parseInt(query.limit, 10) || 50, 1), 200);
+    const offset    = Math.max(parseInt(query.offset, 10) || 0, 0);
+
+    const conditions = [];
+    const params = [];
+
+    if (peran) {
+      conditions.push('LOWER(u.peran) = LOWER(?)');
+      params.push(peran);
+    }
+    if (status) {
+      conditions.push('LOWER(u.status) = LOWER(?)');
+      params.push(status);
+    }
+    if (kataKunci) {
+      const pola = `%${kataKunci}%`;
+      conditions.push(
+        "(LOWER(COALESCE(u.nama, '')) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ? "
+        + "OR LOWER(COALESCE(u.nim, '')) LIKE ? OR LOWER(COALESCE(u.peran, '')) LIKE ? "
+        + "OR LOWER(COALESCE(u.status, '')) LIKE ?)",
+      );
+      params.push(pola, pola, pola, pola, pola);
+    }
+
+    const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    let orderSql = "ORDER BY COALESCE(u.dibuat, '') DESC";
+    if (urut === 'nama') {
+      orderSql = 'ORDER BY LOWER(u.nama) ASC';
+    } else if (urut === 'nama-desc') {
+      orderSql = 'ORDER BY LOWER(u.nama) DESC';
+    } else if (urut === 'dokumen') {
+      orderSql = 'ORDER BY jumlah_dokumen DESC, LOWER(u.nama) ASC';
+    } else if (urut === 'pemeriksaan') {
+      orderSql = 'ORDER BY jumlah_pemeriksaan DESC, LOWER(u.nama) ASC';
+    } else if (urut === 'terakhir' || urut === 'terbaru') {
+      orderSql = "ORDER BY COALESCE(terakhir_memeriksa, '') DESC, LOWER(u.nama) ASC";
+    }
+
+    const totalRow = db.prepare(`SELECT COUNT(*) AS total FROM pengguna u ${whereSql}`).get(...params);
+    const total = Number(totalRow?.total || 0);
+
+    const rows = db.prepare(`
+      WITH stats_uid AS (
+        SELECT
+          d.user_id,
+          COUNT(*) AS jumlah_dokumen,
+          SUM(CASE WHEN h.skor IS NOT NULL THEN 1 ELSE 0 END) AS jumlah_pemeriksaan,
+          SUM(CASE WHEN h.skor IS NOT NULL THEN h.skor ELSE 0 END) AS total_skor,
+          MAX(d.created_at) AS terakhir_memeriksa
+        FROM dokumen d
+        LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+        WHERE d.user_id IS NOT NULL AND d.user_id != ''
+        GROUP BY d.user_id
+      ),
+      stats_nim AS (
+        SELECT
+          d.nim,
+          COUNT(*) AS jumlah_dokumen,
+          SUM(CASE WHEN h.skor IS NOT NULL THEN 1 ELSE 0 END) AS jumlah_pemeriksaan,
+          SUM(CASE WHEN h.skor IS NOT NULL THEN h.skor ELSE 0 END) AS total_skor,
+          MAX(d.created_at) AS terakhir_memeriksa
+        FROM dokumen d
+        LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+        WHERE (d.user_id IS NULL OR d.user_id = '') AND d.nim IS NOT NULL AND d.nim != ''
+        GROUP BY d.nim
+      )
+      SELECT
+        u.*,
+        COALESCE(su.jumlah_dokumen, sn.jumlah_dokumen, 0) AS jumlah_dokumen,
+        COALESCE(su.jumlah_pemeriksaan, sn.jumlah_pemeriksaan, 0) AS jumlah_pemeriksaan,
+        COALESCE(su.total_skor, sn.total_skor, 0) AS total_skor,
+        COALESCE(su.terakhir_memeriksa, sn.terakhir_memeriksa) AS terakhir_memeriksa
+      FROM pengguna u
+      LEFT JOIN stats_uid su ON su.user_id = u.id
+      LEFT JOIN stats_nim sn ON sn.nim = u.nim
+      ${whereSql}
+      ${orderSql}
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
+    const summaryRow = db.prepare(`
+      SELECT
+        SUM(CASE WHEN peran = ? THEN 1 ELSE 0 END) AS mahasiswa,
+        SUM(CASE WHEN peran = ? THEN 1 ELSE 0 END) AS administrator,
+        SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS aktif,
+        SUM(CASE WHEN paket = ? AND premium_berakhir IS NOT NULL AND julianday(premium_berakhir) > julianday(?) THEN 1 ELSE 0 END) AS premium
+      FROM pengguna
+    `).get(config.PERAN_MAHASISWA, config.PERAN_ADMIN, config.STATUS_AKTIF, config.PAKET_PREMIUM, nowIso);
+
+    const docSummaryRow = db.prepare(`
+      SELECT
+        COUNT(*) AS total_dokumen,
+        SUM(CASE WHEN h.skor IS NOT NULL THEN 1 ELSE 0 END) AS total_pemeriksaan,
+        AVG(CASE WHEN h.skor IS NOT NULL THEN h.skor END) AS avg_skor
+      FROM dokumen d
+      LEFT JOIN hasil_analisis h ON h.dokumen_id = d.id
+    `).get();
+
+    const data = rows.map((row) => {
+      const user = toPlainUser(row);
+      const jmlPemeriksaan = Number(row.jumlah_pemeriksaan || 0);
+      return {
+        user,
+        jumlah_dokumen: Number(row.jumlah_dokumen || 0),
+        jumlah_pemeriksaan: jmlPemeriksaan,
+        rata_rata_skor: jmlPemeriksaan > 0 ? Math.round(Number(row.total_skor || 0) / jmlPemeriksaan) : null,
+        terakhir_memeriksa: row.terakhir_memeriksa || null,
+      };
+    });
+
+    return {
+      total,
+      limit,
+      offset,
+      ringkasan: {
+        mahasiswa: Number(summaryRow?.mahasiswa || 0),
+        administrator: Number(summaryRow?.administrator || 0),
+        aktif: Number(summaryRow?.aktif || 0),
+        premium: Number(summaryRow?.premium || 0),
+        total_dokumen: Number(docSummaryRow?.total_dokumen || 0),
+        total_pemeriksaan: Number(docSummaryRow?.total_pemeriksaan || 0),
+        rata_rata_skor: docSummaryRow && docSummaryRow.avg_skor !== null && docSummaryRow.avg_skor !== undefined
+          ? Math.round(Number(docSummaryRow.avg_skor))
+          : null,
+      },
+      data,
     };
   }
 
@@ -1207,12 +2121,26 @@ function createDatabase(config) {
     updateLastLogin,
     updateUserProfile,
     updateUserPassword,
+    setUserEmailVerified,
+    createPasswordResetToken,
+    findPasswordResetTokenByHash,
+    markPasswordResetTokenUsed,
+    createEmailVerificationToken,
+    findEmailVerificationTokenByHash,
+    markEmailVerificationTokenUsed,
     updateUserStatus,
     updateUserRole,
     updateUserSubscription,
     withTransaction,
     listPlans,
+    listAllPlans,
     findPlanByKode,
+    updatePlan,
+    getPaymentSettings,
+    savePaymentSettings,
+    createAuditLog,
+    queryAuditLogs,
+    findResultTextById,
     createTransaction,
     findTransactionById,
     listTransactionsByUser,
@@ -1220,6 +2148,8 @@ function createDatabase(config) {
     updateTransactionSnap,
     updateTransactionProof,
     updateTransactionStatus,
+    expireOverdueTransactions,
+    findActivePendingTransaction,
     recordQuotaUsage,
     countQuotaUsage,
     revokeToken,
@@ -1229,8 +2159,16 @@ function createDatabase(config) {
     findResultById,
     insertResult,
     deleteResultById,
+    getCorpusVersion,
     listCorpusDocuments,
     queryResults,
+    getHistorySummary,
+    getUserActivityStats,
+    queryAdminDocuments,
+    queryAdminUsers,
+    createJob,
+    findJobById,
+    updateJob,
     getAiConfig,
     hasAiConfig,
     saveAiConfig,

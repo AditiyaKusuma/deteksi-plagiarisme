@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const express = require('express');
 const { AppError } = require('../utils/errors');
 const { ambilField, ukuranTerbaca } = require('../utils/helpers');
@@ -17,102 +18,45 @@ function createAdminRouter({
   const router = express.Router();
   const { wajibLogin, wajibAdmin } = authMiddleware;
 
-  function ringkasAktivitasPengguna(semuaHasil) {
-    const peta = new Map();
-
-    semuaHasil.forEach((rekaman) => {
-      const meta = rekaman.document_metadata || {};
-      const kunci = String(meta.user_id || meta.nim || '');
-      if (!kunci) return;
-
-      const tambahkan = (key) => {
-        if (!key) return;
-        const data = peta.get(key) || {
-          jumlah_dokumen: 0,
-          jumlah_pemeriksaan: 0,
-          total_skor: 0,
-          terakhir: null,
-        };
-        data.jumlah_dokumen += 1;
-        if (typeof rekaman.overall_similarity_score === 'number') {
-          data.jumlah_pemeriksaan += 1;
-          data.total_skor += rekaman.overall_similarity_score;
-        }
-        const waktu = rekaman.created_at || null;
-        if (waktu && (!data.terakhir || waktu > data.terakhir)) data.terakhir = waktu;
-        peta.set(key, data);
-      };
-
-      if (meta.user_id) tambahkan(`uid:${meta.user_id}`);
-      if (meta.nim) tambahkan(`nim:${meta.nim}`);
-    });
-
-    return peta;
+  function catatAudit(req, { aksi, targetType = null, targetId = null, detail = null }) {
+    try {
+      const id = `AUD-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+      db.createAuditLog({
+        id,
+        actor_id: req.pengguna?.id || null,
+        actor_email: req.pengguna?.email || null,
+        aksi,
+        target_type: targetType,
+        target_id: targetId ? String(targetId) : null,
+        detail,
+        ip_address: req.ip || null,
+        created_at: new Date().toISOString(),
+      });
+    } catch {
+      /* jangan menggagalkan aksi utama bila log gagal */
+    }
   }
 
   /* ------------------- GET /api/admin/users (UC-09) ------------------------ */
   router.get('/admin/users', wajibLogin, wajibAdmin, (req, res) => {
-    const kataKunci = ambilField(req.query, 'q').toLowerCase();
-    const peran     = ambilField(req.query, 'peran', 'role');
-    const status    = ambilField(req.query, 'status');
-    const urut      = ambilField(req.query, 'urut', 'sort').toLowerCase();
-    const limit     = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
-    const offset    = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const result = db.queryAdminUsers(req.query);
+    const data = result.data.map((entry) => ({
+      ...publikPengguna(entry.user),
+      jumlah_dokumen: entry.jumlah_dokumen,
+      jumlah_pemeriksaan: entry.jumlah_pemeriksaan,
+      rata_rata_skor: entry.rata_rata_skor,
+      terakhir_memeriksa: entry.terakhir_memeriksa,
+    }));
 
-    const semuaPengguna = db.listUsers();
-    const semuaHasil = db.listResults();
-    const aktivitas = ringkasAktivitasPengguna(semuaHasil);
-
-    let data = semuaPengguna.map((pengguna) => {
-      const ringkas = aktivitas.get(`uid:${pengguna.id}`)
-        || (pengguna.nim ? aktivitas.get(`nim:${pengguna.nim}`) : null)
-        || null;
-      return {
-        ...publikPengguna(pengguna),
-        jumlah_dokumen: ringkas ? ringkas.jumlah_dokumen : 0,
-        jumlah_pemeriksaan: ringkas ? ringkas.jumlah_pemeriksaan : 0,
-        rata_rata_skor: ringkas && ringkas.jumlah_pemeriksaan
-          ? Math.round(ringkas.total_skor / ringkas.jumlah_pemeriksaan) : null,
-        terakhir_memeriksa: ringkas ? ringkas.terakhir : null,
-      };
-    });
-
-    if (peran) {
-      data = data.filter((u) => String(u.peran).toLowerCase() === peran.toLowerCase());
-    }
-    if (status) {
-      data = data.filter((u) => String(u.status).toLowerCase() === status.toLowerCase());
-    }
-    if (kataKunci) {
-      data = data.filter((u) => [u.nama, u.email, u.nim, u.peran, u.status]
-        .some((nilai) => String(nilai || '').toLowerCase().includes(kataKunci)));
-    }
-
-    if (urut === 'nama') {
-      data.sort((a, b) => String(a.nama).localeCompare(String(b.nama)));
-    } else if (urut === 'dokumen') {
-      data.sort((a, b) => b.jumlah_dokumen - a.jumlah_dokumen);
-    } else if (urut === 'terakhir') {
-      data.sort((a, b) => String(b.terakhir_memeriksa || '').localeCompare(String(a.terakhir_memeriksa || '')));
-    } else {
-      data.sort((a, b) => String(b.dibuat || '').localeCompare(String(a.dibuat || '')));
-    }
-
-    const halaman = data.slice(offset, offset + limit);
-    res.set('X-Total-Count', String(data.length));
+    res.set('X-Total-Count', String(result.total));
     res.json({
       status: 'success',
-      total: data.length,
-      count: halaman.length,
-      limit,
-      offset,
-      ringkasan: {
-        mahasiswa: semuaPengguna.filter((u) => u.peran === config.PERAN_MAHASISWA).length,
-        administrator: semuaPengguna.filter((u) => u.peran === config.PERAN_ADMIN).length,
-        aktif: semuaPengguna.filter((u) => u.status === config.STATUS_AKTIF).length,
-        premium: semuaPengguna.filter((u) => paymentService.isUserPremium(u)).length,
-      },
-      data: halaman,
+      total: result.total,
+      count: data.length,
+      limit: result.limit,
+      offset: result.offset,
+      ringkasan: result.ringkasan,
+      data,
     });
   });
 
@@ -138,6 +82,12 @@ function createAdminRouter({
       }
 
       const diperbarui = db.updateUserStatus(target.id, statusBaru);
+      catatAudit(req, {
+        aksi: 'USER_STATUS_UPDATED',
+        targetType: 'user',
+        targetId: diperbarui.id,
+        detail: { email: diperbarui.email, status_lama: target.status, status_baru: statusBaru },
+      });
       console.log(`[admin] status ${diperbarui.email} -> ${statusBaru} oleh ${req.pengguna.email}`);
 
       res.json({
@@ -172,6 +122,12 @@ function createAdminRouter({
       }
 
       const diperbarui = db.updateUserRole(target.id, peranBaru);
+      catatAudit(req, {
+        aksi: 'USER_ROLE_UPDATED',
+        targetType: 'user',
+        targetId: diperbarui.id,
+        detail: { email: diperbarui.email, peran_lama: target.peran, peran_baru: peranBaru },
+      });
       console.log(`[admin] peran ${diperbarui.email} -> ${peranBaru} oleh ${req.pengguna.email}`);
 
       res.json({
@@ -196,6 +152,17 @@ function createAdminRouter({
         durasi_hari: durasiHari,
       });
       const publik = publikPengguna(diperbarui);
+      catatAudit(req, {
+        aksi: 'USER_SUBSCRIPTION_UPDATED',
+        targetType: 'user',
+        targetId: diperbarui.id,
+        detail: {
+          email: diperbarui.email,
+          paket: publik.paket,
+          durasi_hari: publik.is_premium ? Number(durasiHari) || 30 : 0,
+          premium_berakhir: publik.premium_berakhir,
+        },
+      });
       console.log(`[admin] langganan ${diperbarui.email} -> ${publik.paket} oleh ${req.pengguna.email}`);
 
       res.json({
@@ -218,6 +185,7 @@ function createAdminRouter({
     const limit     = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
     const offset    = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
+    paymentService.expireOverdueTransactions();
     const semua = db.listAllTransactions();
     let data = semua;
 
@@ -250,6 +218,7 @@ function createAdminRouter({
         lunas: lunas.length,
         menunggu_verifikasi: semua.filter((t) => t.status === 'waiting_verification').length,
         pending: semua.filter((t) => t.status === 'pending').length,
+        expired: semua.filter((t) => t.status === 'expired').length,
         ditolak: semua.filter((t) => t.status === 'rejected').length,
         pengguna_premium: semuaPengguna.filter((u) => paymentService.isUserPremium(u)).length,
       },
@@ -265,6 +234,17 @@ function createAdminRouter({
       const catatan = ambilField(req.body, 'catatan', 'catatan_admin', 'note');
 
       const result = paymentService.verifyManualTransaction(req.pengguna, id, { aksi, catatan });
+      catatAudit(req, {
+        aksi: result.transaction.status === 'paid' ? 'PAYMENT_APPROVED' : 'PAYMENT_REJECTED',
+        targetType: 'transaction',
+        targetId: result.transaction.id,
+        detail: {
+          user_email: result.user?.email || null,
+          nominal: result.transaction.nominal,
+          status: result.transaction.status,
+          catatan: catatan || null,
+        },
+      });
       console.log(`[admin] verifikasi transaksi ${result.transaction.id} -> ${result.transaction.status} `
         + `oleh ${req.pengguna.email}`);
 
@@ -283,75 +263,26 @@ function createAdminRouter({
 
   /* ----------------- GET /api/admin/documents (UC-10) ---------------------- */
   router.get('/admin/documents', wajibLogin, wajibAdmin, (req, res) => {
-    const kataKunci = ambilField(req.query, 'q').toLowerCase();
-    const nim       = ambilField(req.query, 'nim');
-    const jenis     = ambilField(req.query, 'jenis_dokumen', 'jenis').toLowerCase();
-    const limit     = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
-    const offset    = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const result = db.queryAdminDocuments(req.query);
 
-    let data = db.listResults().map((rekaman) => {
-      const meta = rekaman.document_metadata || {};
-      const berkas = rekaman.berkas || {};
-      return {
-        id: rekaman.id || null,
-        nim: meta.nim || null,
-        nama: meta.nama || null,
-        judul: meta.judul || null,
-        jenis_dokumen: meta.jenis_dokumen || null,
-        berkas: {
-          nama_asli: berkas.nama_asli || null,
-          ekstensi: berkas.ekstensi || null,
-          mime_type: berkas.mime_type || null,
-          ukuran: berkas.ukuran || null,
-          ukuran_byte: typeof berkas.ukuran_byte === 'number' ? berkas.ukuran_byte : null,
-        },
-        skor: typeof rekaman.overall_similarity_score === 'number'
-          ? rekaman.overall_similarity_score : null,
-        klasifikasi: rekaman.classification_level || null,
-        jumlah_temuan: Array.isArray(rekaman.flagged_passages) ? rekaman.flagged_passages.length : 0,
-        diunggah_pada: rekaman.created_at || null,
-        diperiksa: typeof rekaman.overall_similarity_score === 'number',
-        analysis_engine: rekaman.analysis_engine || null,
-      };
-    });
-
-    if (nim) {
-      data = data.filter((d) => String(d.nim || '') === nim);
-    }
-    if (jenis) {
-      data = data.filter((d) => String(d.jenis_dokumen || '').toLowerCase().includes(jenis));
-    }
-    if (kataKunci) {
-      data = data.filter((d) => [d.judul, d.nama, d.nim, d.jenis_dokumen, d.berkas.nama_asli]
-        .some((nilai) => String(nilai || '').toLowerCase().includes(kataKunci)));
-    }
-
-    data.sort((a, b) => String(b.diunggah_pada || '').localeCompare(String(a.diunggah_pada || '')));
-
-    const halaman = data.slice(offset, offset + limit);
-    const totalUkuran = data.reduce((jumlah, d) => jumlah + (d.berkas.ukuran_byte || 0), 0);
-
-    res.set('X-Total-Count', String(data.length));
+    res.set('X-Total-Count', String(result.total));
     res.json({
       status: 'success',
-      total: data.length,
-      count: halaman.length,
-      limit,
-      offset,
-      jumlah_byte_total: totalUkuran,
-      jumlah_terbaca_total: ukuranTerbaca(totalUkuran),
-      data: halaman,
+      total: result.total,
+      count: result.data.length,
+      limit: result.limit,
+      offset: result.offset,
+      jumlah_byte_total: result.jumlah_byte_total,
+      jumlah_terbaca_total: ukuranTerbaca(result.jumlah_byte_total),
+      ringkasan: result.ringkasan,
+      data: result.data,
     });
   });
 
   /* ----------------- GET /api/admin/histories (UC-11) ---------------------- */
   router.get('/admin/histories', wajibLogin, wajibAdmin, (req, res) => {
     const { total, limit, offset, data } = db.queryResults(req.query);
-    const semuaHasil = db.listResults();
-
-    const skor = semuaHasil
-      .map((r) => r.overall_similarity_score)
-      .filter((n) => typeof n === 'number');
+    const summary = db.getHistorySummary(req.query);
 
     res.set('X-Total-Count', String(total));
     res.json({
@@ -360,13 +291,9 @@ function createAdminRouter({
       count: data.length,
       limit,
       offset,
-      ringkasan_klasifikasi: {
-        Tinggi: semuaHasil.filter((r) => r.classification_level === 'Tinggi').length,
-        Sedang: semuaHasil.filter((r) => r.classification_level === 'Sedang').length,
-        Rendah: semuaHasil.filter((r) => r.classification_level === 'Rendah').length,
-      },
-      rata_rata_skor: skor.length
-        ? Math.round(skor.reduce((jumlah, n) => jumlah + n, 0) / skor.length) : null,
+      dokumen_unik: summary.dokumen_unik,
+      ringkasan_klasifikasi: summary.ringkasan_klasifikasi,
+      rata_rata_skor: summary.rata_rata_skor,
       data,
     });
   });
@@ -385,6 +312,18 @@ function createAdminRouter({
   router.post('/admin/ai-config', wajibLogin, wajibAdmin, (req, res, next) => {
     try {
       const publicConfig = aiConfigService.updateKonfigAi(req.body || {}, req.pengguna.email);
+      catatAudit(req, {
+        aksi: 'AI_CONFIG_UPDATED',
+        targetType: 'ai_config',
+        targetId: '1',
+        detail: {
+          aktif: publicConfig.aktif,
+          penyedia: publicConfig.penyedia,
+          model: publicConfig.model,
+          timeout: publicConfig.timeout,
+          simpanRiwayat: publicConfig.simpanRiwayat,
+        },
+      });
       console.log(`[ai-config] disimpan oleh ${req.pengguna.email}: `
         + `${publicConfig.penyedia}/${publicConfig.model}, aktif=${publicConfig.aktif}`);
 
@@ -436,6 +375,87 @@ function createAdminRouter({
     } catch (err) {
       next(err);
     }
+  });
+
+  /* ------------ GET & PATCH /api/admin/plans & payment-settings ------------ */
+  router.get('/admin/plans', wajibLogin, wajibAdmin, (req, res) => {
+    res.json({
+      status: 'success',
+      data: db.listAllPlans(),
+    });
+  });
+
+  router.patch('/admin/plans/:kode', wajibLogin, wajibAdmin, (req, res, next) => {
+    try {
+      const kode = String(req.params.kode || '').trim().toLowerCase();
+      const updated = paymentService.adminUpdatePlan(kode, req.body || {});
+      catatAudit(req, {
+        aksi: 'PLAN_UPDATED',
+        targetType: 'plan',
+        targetId: updated.kode,
+        detail: {
+          nama: updated.nama,
+          harga: updated.harga,
+          durasi_hari: updated.durasi_hari,
+          kuota_bulanan: updated.kuota_bulanan,
+          maks_ukuran_mb: updated.maks_ukuran_mb,
+          aktif: updated.aktif,
+        },
+      });
+      res.json({
+        status: 'success',
+        message: `Paket "${updated.nama}" berhasil diperbarui.`,
+        plan: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/admin/payment-settings', wajibLogin, wajibAdmin, (req, res) => {
+    res.json({
+      status: 'success',
+      settings: paymentService.getEffectivePaymentSettings(),
+    });
+  });
+
+  router.patch('/admin/payment-settings', wajibLogin, wajibAdmin, (req, res, next) => {
+    try {
+      const updated = paymentService.adminUpdatePaymentSettings(req.pengguna, req.body || {});
+      catatAudit(req, {
+        aksi: 'PAYMENT_SETTINGS_UPDATED',
+        targetType: 'payment_settings',
+        targetId: '1',
+        detail: {
+          manual_aktif: updated.manual_aktif,
+          bank_name: updated.bank_name,
+          bank_account: updated.bank_account,
+          expiry_hours: updated.expiry_hours,
+        },
+      });
+      res.json({
+        status: 'success',
+        message: 'Pengaturan rekening dan metode pembayaran berhasil disimpan.',
+        settings: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  /* -------------------- GET /api/admin/audit-logs -------------------------- */
+  router.get('/admin/audit-logs', wajibLogin, wajibAdmin, (req, res) => {
+    const result = db.queryAuditLogs(req.query);
+    res.set('X-Total-Count', String(result.total));
+    res.json({
+      status: 'success',
+      total: result.total,
+      count: result.data.length,
+      limit: result.limit,
+      offset: result.offset,
+      aksi_tersedia: result.aksi_tersedia,
+      data: result.data,
+    });
   });
 
   return router;

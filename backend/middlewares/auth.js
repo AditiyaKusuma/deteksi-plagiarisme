@@ -40,6 +40,9 @@ function createAuthMiddleware({ config, db, tokenService }) {
     if (String(pengguna.status) !== config.STATUS_AKTIF) {
       return next(new AppError(403, 'Akses ditolak: akun ini sedang tidak aktif.'));
     }
+    if (pengguna.token_valid_after && Number(payload.iat) < Number(pengguna.token_valid_after)) {
+      return next(new AppError(401, 'Sesi sudah tidak berlaku karena perubahan keamanan akun. Silakan masuk kembali.'));
+    }
 
     req.pengguna = pengguna;
     req.sesi = payload;

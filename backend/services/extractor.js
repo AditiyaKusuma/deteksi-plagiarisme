@@ -43,7 +43,7 @@ function hitungKata(teks) {
 function validasiMagicBytes(filePath, format, namaBerkas) {
   const header = Buffer.alloc(8);
   const fd = fs.openSync(filePath, 'r');
-  let bytesRead = 0;
+  let bytesRead;
   try {
     bytesRead = fs.readSync(fd, header, 0, 8, 0);
   } finally {
@@ -89,7 +89,7 @@ function createExtractorService(config) {
 
     validasiMagicBytes(filePath, format, namaBerkas);
 
-    let teks = '';
+    let teks;
     let halaman = null;
 
     try {

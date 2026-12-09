@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   BookOpenCheck,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock3,
   FileSearch,
   FolderOpen,
@@ -27,14 +29,17 @@ import { btn, inputClass, badge } from '@/lib/ui';
 const route = useRoute();
 const router = useRouter();
 
+const PAGE_SIZE = 20;
 const documents = ref([]);
 const total = ref(0);
 const totalReadable = ref('');
+const serverRingkasan = ref({ diperiksa: 0, belum_diperiksa: 0, rata_rata_skor: null });
 const loading = ref(true);
 const error = ref(null);
 const search = ref('');
 const filterJenis = ref('');
 const filterStatus = ref('');
+const page = ref(1);
 const isDev = import.meta.env.DEV;
 const demoMode = ref('normal');
 
@@ -82,20 +87,31 @@ async function loadDocuments() {
   loading.value = true;
   error.value = null;
 
-  const query = { limit: 200, offset: 0 };
+  const query = { limit: PAGE_SIZE, offset: (page.value - 1) * PAGE_SIZE };
   if (search.value.trim()) query.q = search.value.trim();
   if (nimFilter.value) query.nim = nimFilter.value;
   if (filterJenis.value) query.jenis_dokumen = filterJenis.value;
+  if (filterStatus.value) query.status = filterStatus.value;
 
   try {
     const result = await request('/api/admin/documents', { query });
     documents.value = (result?.data || []).map(normalizeDocument);
     total.value = typeof result?.total === 'number' ? result.total : documents.value.length;
     totalReadable.value = result?.jumlah_terbaca_total || '';
+    if (result?.ringkasan) {
+      serverRingkasan.value = {
+        diperiksa: Number(result.ringkasan.diperiksa) || 0,
+        belum_diperiksa: Number(result.ringkasan.belum_diperiksa) || 0,
+        rata_rata_skor: typeof result.ringkasan.rata_rata_skor === 'number'
+          ? result.ringkasan.rata_rata_skor
+          : null,
+      };
+    }
   } catch (err) {
     documents.value = [];
     total.value = 0;
     totalReadable.value = '';
+    serverRingkasan.value = { diperiksa: 0, belum_diperiksa: 0, rata_rata_skor: null };
     error.value = err;
   } finally {
     loading.value = false;
@@ -107,44 +123,50 @@ function refresh() {
   loadDocuments();
 }
 
-const visibleDocuments = computed(() => {
-  if (demoMode.value !== 'normal' || error.value) return [];
-
-  const keyword = search.value.trim().toLowerCase();
-  const jenis = filterJenis.value;
-  const status = filterStatus.value;
-
-  return documents.value.filter((doc) => {
-    if (jenis && jenisKey(doc.jenis) !== jenis) return false;
-    if (status === 'diperiksa' && doc.score === null) return false;
-    if (status === 'belum' && doc.score !== null) return false;
-    if (!keyword) return true;
-    return `${doc.title} ${doc.file} ${doc.nim} ${doc.jenis} ${doc.name}`.toLowerCase().includes(keyword);
-  });
+const hasFilter = computed(() => Boolean(search.value.trim() || filterJenis.value || filterStatus.value || nimFilter.value));
+const visibleDocuments = computed(() => (demoMode.value !== 'normal' || error.value ? [] : documents.value));
+const pageCount = computed(() => Math.max(Math.ceil(total.value / PAGE_SIZE), 1));
+const currentPage = computed(() => Math.min(Math.max(page.value, 1), pageCount.value));
+const pageNumbers = computed(() => {
+  const list = [];
+  for (let i = Math.max(1, currentPage.value - 2); i <= Math.min(pageCount.value, currentPage.value + 2); i += 1) {
+    list.push(i);
+  }
+  return list;
 });
+const pageRangeText = computed(() => {
+  if (!total.value) return '0 dokumen';
+  const start = (currentPage.value - 1) * PAGE_SIZE + 1;
+  const end = start + visibleDocuments.value.length - 1;
+  return `Menampilkan ${start}–${end} dari ${total.value} dokumen${totalReadable.value ? ` · ${totalReadable.value}` : ''}`;
+});
+
+function goToPage(target) {
+  const next = Math.min(Math.max(target, 1), pageCount.value);
+  if (next === page.value) return;
+  page.value = next;
+  loadDocuments();
+}
 
 const stats = computed(() => {
   if (error.value || demoMode.value === 'kosong') {
     return { total: '0', checked: '0', unchecked: '0', average: '—' };
   }
 
-  const checked = documents.value.filter((doc) => doc.score !== null);
-  const sum = checked.reduce((acc, doc) => acc + doc.score, 0);
-
   return {
     total: String(total.value),
-    checked: String(checked.length),
-    unchecked: String(Math.max(documents.value.length - checked.length, 0)),
-    average: checked.length ? `${Math.round(sum / checked.length)}%` : '—',
+    checked: String(serverRingkasan.value.diperiksa),
+    unchecked: String(serverRingkasan.value.belum_diperiksa),
+    average: serverRingkasan.value.rata_rata_skor != null ? `${serverRingkasan.value.rata_rata_skor}%` : '—',
   };
 });
 
 const showEmpty = computed(
-  () => !loading.value && !error.value && (demoMode.value === 'kosong' || documents.value.length === 0),
+  () => !loading.value && !error.value && (demoMode.value === 'kosong' || (total.value === 0 && !hasFilter.value)),
 );
 
 const showSearchEmpty = computed(
-  () => !loading.value && !error.value && documents.value.length > 0 && visibleDocuments.value.length === 0,
+  () => !loading.value && !error.value && total.value === 0 && hasFilter.value,
 );
 
 function openDetail(doc) {
@@ -229,12 +251,14 @@ function openResult() {
   router.push(`/hasil/${encodeURIComponent(detail.value.id)}`);
 }
 
-watch([search, filterJenis, filterStatus], () => {
+watch(search, () => {
+  page.value = 1;
   if (searchTimer) window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(loadDocuments, 300);
 });
 
-watch(nimFilter, () => {
+watch([filterJenis, filterStatus, nimFilter], () => {
+  page.value = 1;
   loadDocuments();
 });
 
@@ -284,7 +308,7 @@ onBeforeUnmount(() => {
           <div>
             <h2 class="text-sm font-bold text-slate-900">Daftar Dokumen</h2>
             <p class="text-xs text-slate-500">
-              {{ loading ? 'Memuat dokumen…' : `Menampilkan ${visibleDocuments.length} dari ${documents.length} dokumen${totalReadable ? ` · ${totalReadable}` : ''}` }}
+              {{ loading ? 'Memuat dokumen…' : pageRangeText }}
             </p>
           </div>
         </div>
@@ -391,9 +415,43 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
 
-        <p v-if="total > documents.length" class="border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
-          Menampilkan {{ documents.length }} dari {{ total }} dokumen. Gunakan pencarian atau filter untuk mempersempit data.
-        </p>
+        <div v-if="pageCount > 1" class="flex flex-col gap-3 border-t border-slate-100 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 no-print">
+          <p class="text-xs text-slate-500">{{ pageRangeText }}</p>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="grid h-8 w-8 place-items-center rounded-lg text-slate-500 ring-1 ring-inset ring-slate-200 transition hover:bg-slate-100 disabled:opacity-40"
+              :disabled="currentPage === 1"
+              aria-label="Halaman sebelumnya"
+              @click="goToPage(currentPage - 1)"
+            >
+              <ChevronLeft class="h-4 w-4" />
+            </button>
+            <button
+              v-for="number in pageNumbers"
+              :key="number"
+              type="button"
+              class="grid h-8 min-w-8 place-items-center rounded-lg px-2 text-xs font-semibold transition"
+              :class="
+                number === currentPage
+                  ? 'bg-brand-600 text-white'
+                  : 'text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100'
+              "
+              @click="goToPage(number)"
+            >
+              {{ number }}
+            </button>
+            <button
+              type="button"
+              class="grid h-8 w-8 place-items-center rounded-lg text-slate-500 ring-1 ring-inset ring-slate-200 transition hover:bg-slate-100 disabled:opacity-40"
+              :disabled="currentPage === pageCount"
+              aria-label="Halaman berikutnya"
+              @click="goToPage(currentPage + 1)"
+            >
+              <ChevronRight class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
       </div>
     </section>
 

@@ -49,6 +49,18 @@ function createPaymentService({ config, db, aiConfigService }) {
     return Boolean(config.MIDTRANS_SERVER_KEY && config.MIDTRANS_CLIENT_KEY);
   }
 
+  /**
+   * Menandai otomatis transaksi berstatus 'pending' (yang belum punya bukti bayar)
+   * menjadi 'expired' apabila melewati kadaluarsa_pada.
+   * Transaksi 'waiting_verification' sengaja tidak di-expire agar bukti yang sudah
+   * diunggah pengguna tetap aman menunggu verifikasi Administrator.
+   */
+  function expireOverdueTransactions({ sekarang = new Date(), userId = null, txId = null } = {}) {
+    const waktu = sekarang instanceof Date ? sekarang : new Date(sekarang);
+    const nowIso = Number.isNaN(waktu.getTime()) ? new Date().toISOString() : waktu.toISOString();
+    return db.expireOverdueTransactions({ nowIso, userId, txId });
+  }
+
   function isUserPremium(user, sekarang = new Date()) {
     if (!user) return false;
     if (user.paket !== config.PAKET_PREMIUM) return false;
@@ -57,21 +69,37 @@ function createPaymentService({ config, db, aiConfigService }) {
     return !Number.isNaN(berakhir.getTime()) && berakhir.getTime() > sekarang.getTime();
   }
 
+  function getEffectivePaymentSettings() {
+    const stored = typeof db.getPaymentSettings === 'function' ? db.getPaymentSettings() : null;
+    return {
+      manual_aktif: stored ? stored.manual_aktif !== false : config.PAYMENT_MANUAL_ENABLED,
+      bank_name: (stored && stored.bank_name) || config.PAYMENT_BANK_NAME,
+      bank_account: (stored && stored.bank_account) || config.PAYMENT_BANK_ACCOUNT,
+      bank_holder: (stored && stored.bank_holder) || config.PAYMENT_BANK_HOLDER,
+      ewallet_info: (stored && stored.ewallet_info) || config.PAYMENT_EWALLET_INFO,
+      expiry_hours: (stored && stored.expiry_hours) || config.PAYMENT_EXPIRY_HOURS,
+      diperbarui: stored?.diperbarui || null,
+      diperbarui_oleh: stored?.diperbarui_oleh || null,
+      tersimpan: Boolean(stored),
+    };
+  }
+
   function getPublicPaymentConfig() {
     const aktifMidtrans = midtransSiap();
+    const s = getEffectivePaymentSettings();
     return {
       midtrans_aktif: aktifMidtrans,
       midtrans_is_production: config.MIDTRANS_IS_PRODUCTION,
       midtrans_client_key: aktifMidtrans ? config.MIDTRANS_CLIENT_KEY : '',
       midtrans_snap_script_url: `${config.MIDTRANS_SNAP_URL}/snap/snap.js`,
-      manual_aktif: config.PAYMENT_MANUAL_ENABLED,
+      manual_aktif: s.manual_aktif,
       rekening: {
-        bank: config.PAYMENT_BANK_NAME,
-        nomor: config.PAYMENT_BANK_ACCOUNT,
-        atas_nama: config.PAYMENT_BANK_HOLDER,
-        ewallet: config.PAYMENT_EWALLET_INFO,
+        bank: s.bank_name,
+        nomor: s.bank_account,
+        atas_nama: s.bank_holder,
+        ewallet: s.ewallet_info,
       },
-      batas_waktu_jam: config.PAYMENT_EXPIRY_HOURS,
+      batas_waktu_jam: s.expiry_hours,
     };
   }
 
@@ -81,14 +109,20 @@ function createPaymentService({ config, db, aiConfigService }) {
     const periode = periodeBulanSekarang(sekarang);
     const terpakai = user ? db.countQuotaUsage(user.id, periode) : 0;
 
+    const freePlan = typeof db.findPlanByKode === 'function' ? db.findPlanByKode('free') : null;
+    const premPlan = typeof db.findPlanByKode === 'function' ? db.findPlanByKode('premium_bulanan') : null;
+    const freeQuota = freePlan?.kuota_bulanan ?? config.FREE_QUOTA_PER_MONTH;
+    const freeMaxMb = freePlan?.maks_ukuran_mb ?? config.FREE_MAX_FILE_MB;
+    const premMaxMb = premPlan?.maks_ukuran_mb ?? config.PREMIUM_MAX_FILE_MB;
+
     const panelMaxMb = aiConfigService
       ? aiConfigService.konfigLlm().maksUkuranMb
       : config.MAKS_UKURAN_MB;
-    const tierMaxMb = (premium || admin) ? config.PREMIUM_MAX_FILE_MB : config.FREE_MAX_FILE_MB;
+    const tierMaxMb = (premium || admin) ? premMaxMb : freeMaxMb;
     const maksUkuranMb = Math.min(tierMaxMb, panelMaxMb);
 
     const unlimited = premium || admin;
-    const kuotaBulanan = unlimited ? null : config.FREE_QUOTA_PER_MONTH;
+    const kuotaBulanan = unlimited ? null : freeQuota;
     const sisaKuota = unlimited ? null : Math.max(kuotaBulanan - terpakai, 0);
     const kuotaHabis = !unlimited && terpakai >= kuotaBulanan;
 
@@ -141,7 +175,7 @@ function createPaymentService({ config, db, aiConfigService }) {
       },
       expiry: {
         unit: 'hour',
-        duration: config.PAYMENT_EXPIRY_HOURS,
+        duration: getEffectivePaymentSettings().expiry_hours,
       },
     };
 
@@ -205,14 +239,31 @@ function createPaymentService({ config, db, aiConfigService }) {
         + 'Silakan gunakan metode Transfer Manual.',
         { field: 'metode', midtrans_aktif: false });
     }
-    if (metodeNorm === 'manual' && !config.PAYMENT_MANUAL_ENABLED) {
+    const paySettings = getEffectivePaymentSettings();
+    if (metodeNorm === 'manual' && !paySettings.manual_aktif) {
       throw new AppError(400, 'Metode Transfer Manual sedang dinonaktifkan oleh Administrator.', {
         field: 'metode',
       });
     }
 
     const sekarang = new Date();
-    const kadaluarsa = new Date(sekarang.getTime() + config.PAYMENT_EXPIRY_HOURS * 3600 * 1000);
+    expireOverdueTransactions({ sekarang, userId: user.id });
+
+    const pendingDuplikat = db.findActivePendingTransaction(user.id, plan.kode);
+    if (pendingDuplikat) {
+      throw new AppError(
+        409,
+        `Kamu masih memiliki transaksi menunggu pembayaran (${pendingDuplikat.id}) untuk paket ${plan.nama}. `
+        + 'Selesaikan pembayaran atau batalkan transaksi tersebut terlebih dahulu.',
+        {
+          code: 'DUPLICATE_PENDING_TRANSACTION',
+          transaction_id: pendingDuplikat.id,
+          paket_kode: plan.kode,
+        },
+      );
+    }
+
+    const kadaluarsa = new Date(sekarang.getTime() + paySettings.expiry_hours * 3600 * 1000);
     const id = buatIdTransaksi(sekarang);
 
     let tx = db.createTransaction({
@@ -254,6 +305,7 @@ function createPaymentService({ config, db, aiConfigService }) {
   }
 
   function uploadManualProof(user, txId, file, catatan) {
+    expireOverdueTransactions({ txId });
     const tx = db.findTransactionById(txId);
     if (!tx) {
       throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
@@ -263,6 +315,13 @@ function createPaymentService({ config, db, aiConfigService }) {
     }
     if (tx.metode !== 'manual') {
       throw new AppError(400, 'Unggah bukti pembayaran hanya berlaku untuk metode Transfer Manual.');
+    }
+    if (tx.status === STATUS_TX.EXPIRED) {
+      throw new AppError(
+        400,
+        'Transaksi ini telah kedaluwarsa melewati batas waktu pembayaran. Silakan buat transaksi baru.',
+        { status: tx.status, code: 'TRANSACTION_EXPIRED' },
+      );
     }
     if (![STATUS_TX.PENDING, STATUS_TX.REJECTED].includes(tx.status)) {
       throw new AppError(400,
@@ -299,12 +358,19 @@ function createPaymentService({ config, db, aiConfigService }) {
   }
 
   function cancelTransaction(user, txId) {
+    expireOverdueTransactions({ txId });
     const tx = db.findTransactionById(txId);
     if (!tx) {
       throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
     }
     if (tx.user_id !== user.id && user.peran !== config.PERAN_ADMIN) {
       throw new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.');
+    }
+    if (tx.status === STATUS_TX.EXPIRED) {
+      throw new AppError(400, 'Transaksi ini sudah kedaluwarsa (expired) sehingga tidak perlu dibatalkan.', {
+        status: tx.status,
+        code: 'TRANSACTION_EXPIRED',
+      });
     }
     if (![STATUS_TX.PENDING, STATUS_TX.WAITING_VERIFICATION, STATUS_TX.REJECTED].includes(tx.status)) {
       throw new AppError(400, `Transaksi berstatus "${tx.status}" tidak dapat dibatalkan.`);
@@ -502,6 +568,7 @@ function createPaymentService({ config, db, aiConfigService }) {
   }
 
   function verifyManualTransaction(adminUser, txId, { aksi, catatan }) {
+    expireOverdueTransactions({ txId });
     const tx = db.findTransactionById(txId);
     if (!tx) {
       throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
@@ -512,6 +579,13 @@ function createPaymentService({ config, db, aiConfigService }) {
     }
     if (tx.status === STATUS_TX.PAID) {
       throw new AppError(400, 'Transaksi ini sudah lunas dan telah mengaktifkan paket Premium.');
+    }
+    if (tx.status === STATUS_TX.EXPIRED && (aksiNorm === 'approve' || aksiNorm === 'setujui')) {
+      throw new AppError(
+        400,
+        'Transaksi yang sudah kedaluwarsa (expired) tidak dapat disetujui. Minta pengguna membuat transaksi baru.',
+        { status: tx.status, code: 'TRANSACTION_EXPIRED' },
+      );
     }
 
     const catatanBersih = String(catatan || '').trim().slice(0, 300) || null;
@@ -566,10 +640,119 @@ function createPaymentService({ config, db, aiConfigService }) {
     throw new AppError(400, 'Field "paket" harus bernilai "Gratis" atau "Premium".', { field: 'paket' });
   }
 
+  function adminUpdatePlan(kode, body = {}) {
+    const existing = db.findPlanByKode(kode);
+    if (!existing) {
+      throw new AppError(404, `Paket langganan "${kode}" tidak ditemukan.`);
+    }
+
+    const nama = body.nama !== undefined ? String(body.nama || '').trim() : existing.nama;
+    if (nama.length < 2 || nama.length > 80) {
+      throw new AppError(400, 'Field "nama" paket wajib diisi (2–80 karakter).', { field: 'nama' });
+    }
+
+    const deskripsi = body.deskripsi !== undefined
+      ? String(body.deskripsi || '').trim().slice(0, 300)
+      : existing.deskripsi;
+
+    const harga = body.harga !== undefined ? Number(body.harga) : existing.harga;
+    if (!Number.isFinite(harga) || harga < 0 || harga > 100_000_000) {
+      throw new AppError(400, 'Field "harga" harus berupa angka antara 0 dan 100.000.000.', { field: 'harga' });
+    }
+
+    const durasiHari = body.durasi_hari !== undefined ? Number(body.durasi_hari) : existing.durasi_hari;
+    if (!Number.isFinite(durasiHari) || durasiHari < 0 || durasiHari > 3650) {
+      throw new AppError(400, 'Field "durasi_hari" harus berupa angka antara 0 dan 3650.', { field: 'durasi_hari' });
+    }
+
+    let kuotaBulanan = existing.kuota_bulanan;
+    if (body.kuota_bulanan !== undefined) {
+      if (body.kuota_bulanan === null || body.kuota_bulanan === '') {
+        kuotaBulanan = null;
+      } else {
+        const q = Number(body.kuota_bulanan);
+        if (!Number.isFinite(q) || q < 1 || q > 10000) {
+          throw new AppError(400, 'Field "kuota_bulanan" harus kosong (unlimited) atau angka 1–10000.', {
+            field: 'kuota_bulanan',
+          });
+        }
+        kuotaBulanan = Math.round(q);
+      }
+    }
+
+    const maksUkuranMb = body.maks_ukuran_mb !== undefined
+      ? Number(body.maks_ukuran_mb)
+      : existing.maks_ukuran_mb;
+    if (!Number.isFinite(maksUkuranMb) || maksUkuranMb < 1 || maksUkuranMb > config.MAKS_UKURAN_MB) {
+      throw new AppError(400, `Field "maks_ukuran_mb" harus antara 1 dan ${config.MAKS_UKURAN_MB} MB.`, {
+        field: 'maks_ukuran_mb',
+      });
+    }
+
+    let fitur = existing.fitur;
+    if (body.fitur !== undefined) {
+      if (!Array.isArray(body.fitur)) {
+        throw new AppError(400, 'Field "fitur" harus berupa array teks.', { field: 'fitur' });
+      }
+      fitur = body.fitur.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 12);
+    }
+
+    const unggulan = body.unggulan !== undefined ? Boolean(body.unggulan) : existing.unggulan;
+    const aktif = body.aktif !== undefined ? Boolean(body.aktif) : existing.aktif;
+
+    return db.updatePlan(existing.kode, {
+      nama,
+      deskripsi,
+      harga: Math.round(harga),
+      durasi_hari: Math.round(durasiHari),
+      kuota_bulanan: kuotaBulanan,
+      maks_ukuran_mb: Math.round(maksUkuranMb),
+      fitur,
+      unggulan,
+      aktif,
+    });
+  }
+
+  function adminUpdatePaymentSettings(adminUser, body = {}) {
+    const current = getEffectivePaymentSettings();
+    const manualAktif = body.manual_aktif !== undefined ? Boolean(body.manual_aktif) : current.manual_aktif;
+    const bankName = body.bank_name !== undefined ? String(body.bank_name || '').trim() : current.bank_name;
+    const bankAccount = body.bank_account !== undefined ? String(body.bank_account || '').trim() : current.bank_account;
+    const bankHolder = body.bank_holder !== undefined ? String(body.bank_holder || '').trim() : current.bank_holder;
+    const ewalletInfo = body.ewallet_info !== undefined ? String(body.ewallet_info || '').trim() : current.ewallet_info;
+    const expiryRaw = body.expiry_hours !== undefined ? Number(body.expiry_hours) : current.expiry_hours;
+
+    if (manualAktif && (!bankName || !bankAccount || !bankHolder)) {
+      throw new AppError(400, 'Nama bank, nomor rekening, dan atas nama wajib diisi saat Transfer Manual aktif.', {
+        field: 'bank_account',
+      });
+    }
+    if (!Number.isFinite(expiryRaw) || expiryRaw < 1 || expiryRaw > 168) {
+      throw new AppError(400, 'Batas waktu pembayaran ("expiry_hours") harus antara 1 dan 168 jam.', {
+        field: 'expiry_hours',
+      });
+    }
+
+    db.savePaymentSettings({
+      manual_aktif: manualAktif,
+      bank_name: bankName.slice(0, 100),
+      bank_account: bankAccount.slice(0, 60),
+      bank_holder: bankHolder.slice(0, 100),
+      ewallet_info: ewalletInfo.slice(0, 200),
+      expiry_hours: Math.round(expiryRaw),
+      diperbarui: new Date().toISOString(),
+      diperbarui_oleh: adminUser?.email || null,
+    });
+
+    return getEffectivePaymentSettings();
+  }
+
   return {
     STATUS_TX,
     midtransSiap,
+    expireOverdueTransactions,
     isUserPremium,
+    getEffectivePaymentSettings,
     getPublicPaymentConfig,
     getSubscriptionStatus,
     createCheckout,
@@ -581,6 +764,8 @@ function createPaymentService({ config, db, aiConfigService }) {
     syncMidtransTransaction,
     verifyManualTransaction,
     adminUpdateUserSubscription,
+    adminUpdatePlan,
+    adminUpdatePaymentSettings,
   };
 }
 

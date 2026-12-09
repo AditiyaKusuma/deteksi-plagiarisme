@@ -81,7 +81,7 @@ function createTokenService(config) {
   }
 
   function buatTokenSesi(user) {
-    const sekarang = Date.now();
+    const sekarang = Math.max(Date.now(), Number(user.token_valid_after) || 0);
     const payload = {
       sub: user.id,
       nama: user.nama,

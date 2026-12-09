@@ -1,7 +1,7 @@
 /* ============================================================================
- * api.js — Klien REST API + penyimpanan sesi
- * Semua permintaan ke backend melewati fungsi request() agar header token,
- * timeout, dan format galat konsisten di seluruh halaman.
+ * api.js — Klien REST API + penyimpanan profil sesi non-sensitif
+ * Autentikasi SPA mengutamakan HttpOnly cookie ("ippl_session") yang dikelola
+ * oleh browser sehingga token sesi mentah tidak disimpan di sessionStorage/localStorage.
  * ========================================================================== */
 
 export const TOKEN_KEY = 'ipplToken';
@@ -9,13 +9,14 @@ export const SESSION_KEY = 'sesiPengguna';
 export const ADMIN_SESSION_KEY = 'sesiAdmin';
 
 export const TIMEOUT_DEFAULT = 15000;
-export const TIMEOUT_UPLOAD = 120000;
+// Longgar agar tetap mencukupi saat batas timeout LLM disetel hingga 120 detik + ekstraksi dokumen.
+export const TIMEOUT_UPLOAD = 180000;
 
 export const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '');
 
 function readJson(key, fallback) {
   try {
-    const raw = window.sessionStorage.getItem(key);
+    const raw = window.localStorage.getItem(key) || window.sessionStorage.getItem(key);
     return raw ? JSON.parse(raw) : fallback;
   } catch {
     return fallback;
@@ -24,14 +25,24 @@ function readJson(key, fallback) {
 
 function writeJson(key, value) {
   try {
-    window.sessionStorage.setItem(key, JSON.stringify(value));
+    window.localStorage.setItem(key, JSON.stringify(value));
     return true;
   } catch {
-    return false;
+    try {
+      window.sessionStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
 function removeKey(key) {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    /* diabaikan */
+  }
   try {
     window.sessionStorage.removeItem(key);
   } catch {
@@ -39,8 +50,12 @@ function removeKey(key) {
   }
 }
 
+/**
+ * Token mentah tidak lagi disimpan di Web Storage (autentikasi memakai HttpOnly cookie).
+ * Fungsi dipertahankan demi kompatibilitas impor lama.
+ */
 export function getToken() {
-  return String(readJson(TOKEN_KEY, '') || '');
+  return '';
 }
 
 export function getSession() {
@@ -67,20 +82,22 @@ export function saveLogin(payload) {
     paket: user.paket || 'Gratis',
     is_premium: Boolean(user.is_premium),
     premium_berakhir: user.premium_berakhir || null,
+    email_verified: user.email_verified !== false,
+    default_password_warning: Boolean(data.default_password_warning),
     masuk: apiSession.masuk || new Date().toISOString(),
     kedaluwarsa: data.kedaluwarsa || null,
     id: user.id || null,
   };
 
+  // Pastikan tidak ada sisa token mentah lama di Web Storage
   removeKey(TOKEN_KEY);
   removeKey(SESSION_KEY);
   removeKey(ADMIN_SESSION_KEY);
 
-  const tokenSaved = writeJson(TOKEN_KEY, String(data.token || ''));
   if (session.peran === 'Administrator') writeJson(ADMIN_SESSION_KEY, session);
   writeJson(SESSION_KEY, session);
 
-  return tokenSaved && Boolean(data.token);
+  return Boolean(session.id || session.email);
 }
 
 export function clearSession() {
@@ -136,11 +153,7 @@ export async function request(path, options = {}) {
     payload = JSON.stringify(body);
   }
 
-  if (auth && !finalHeaders.Authorization) {
-    const token = getToken();
-    if (token) finalHeaders.Authorization = `Bearer ${token}`;
-  }
-
+  // Autentikasi SPA menggunakan HttpOnly cookie melalui credentials: 'same-origin' / 'include'.
   try {
     const response = await fetch(buildUrl(path, query), {
       method: method || (payload ? 'POST' : 'GET'),
@@ -159,7 +172,7 @@ export async function request(path, options = {}) {
     }
 
     if (!response.ok) {
-      if (response.status === 401) {
+      if (response.status === 401 && auth) {
         clearSession();
         window.dispatchEvent(new CustomEvent('ippl:unauthorized'));
       }
@@ -217,13 +230,7 @@ export async function login(email, password, role) {
     timeout: 20000,
   });
 
-  if (!saveLogin(data)) {
-    throw makeError(
-      'Penyimpanan browser diblokir sehingga sesi tidak dapat dibuat. '
-        + 'Aktifkan cookie/site data lalu coba lagi.',
-    );
-  }
-
+  saveLogin(data);
   return data;
 }
 
@@ -242,11 +249,47 @@ export function register(payload) {
   });
 }
 
+export function forgotPassword(email) {
+  return request('/api/auth/forgot-password', {
+    method: 'POST',
+    body: { email },
+    auth: false,
+    timeout: 20000,
+  });
+}
+
+export function resetPassword(payload) {
+  return request('/api/auth/reset-password', {
+    method: 'POST',
+    body: payload,
+    auth: false,
+    timeout: 20000,
+  });
+}
+
+export function verifyEmail(token) {
+  return request('/api/auth/verify-email', {
+    method: 'POST',
+    body: { token },
+    auth: false,
+    timeout: 20000,
+  });
+}
+
+export function resendVerification(email) {
+  return request('/api/auth/resend-verification', {
+    method: 'POST',
+    body: { email },
+    auth: false,
+    timeout: 20000,
+  });
+}
+
 export function health() {
   return request('/api/health', { auth: false });
 }
 
-export function updateSessionUser(user) {
+export function updateSessionUser(user, extra = {}) {
   if (!user) return;
   const current = getSession() || {};
   const next = {
@@ -258,14 +301,19 @@ export function updateSessionUser(user) {
     paket: user.paket !== undefined ? user.paket : (current.paket || 'Gratis'),
     is_premium: user.is_premium !== undefined ? Boolean(user.is_premium) : Boolean(current.is_premium),
     premium_berakhir: user.premium_berakhir !== undefined ? user.premium_berakhir : (current.premium_berakhir || null),
+    email_verified: user.email_verified !== undefined ? Boolean(user.email_verified) : (current.email_verified !== false),
+    default_password_warning: extra.default_password_warning !== undefined
+      ? Boolean(extra.default_password_warning)
+      : Boolean(current.default_password_warning),
     id: user.id || current.id || null,
   };
   if (next.peran === 'Administrator') writeJson(ADMIN_SESSION_KEY, next);
   writeJson(SESSION_KEY, next);
 }
 
-export function updateToken(token) {
-  if (token) writeJson(TOKEN_KEY, String(token));
+export function updateToken() {
+  // No-op: sesi SPA dikelola melalui HttpOnly cookie oleh server.
+  removeKey(TOKEN_KEY);
 }
 
 export async function logoutServer() {
@@ -289,13 +337,8 @@ export function updatePassword(payload) {
 }
 
 export async function downloadResultFile(id, fallbackFilename = 'dokumen') {
-  const token = getToken();
-  const headers = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-
   const response = await fetch(buildUrl(`/api/results/${encodeURIComponent(id)}/file`), {
     method: 'GET',
-    headers,
     credentials: API_BASE ? 'include' : 'same-origin',
   });
 
@@ -365,13 +408,8 @@ export function cancelPayment(id) {
 }
 
 export async function fetchProofBlob(id) {
-  const token = getToken();
-  const headers = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-
   const response = await fetch(buildUrl(`/api/payments/${encodeURIComponent(id)}/proof`), {
     method: 'GET',
-    headers,
     credentials: API_BASE ? 'include' : 'same-origin',
   });
 
@@ -407,4 +445,36 @@ export function updateAdminUserSubscription(id, payload) {
     method: 'PATCH',
     body: payload,
   });
+}
+
+/* ---- Teks Hasil Analisis & Manajemen Admin (Paket, Rekening, Audit Log) ---- */
+
+export function fetchResultText(id) {
+  return request(`/api/results/${encodeURIComponent(id)}/text`, { timeout: 30000 });
+}
+
+export function fetchAdminPlans() {
+  return request('/api/admin/plans');
+}
+
+export function updateAdminPlan(kode, payload) {
+  return request(`/api/admin/plans/${encodeURIComponent(kode)}`, {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function fetchAdminPaymentSettings() {
+  return request('/api/admin/payment-settings');
+}
+
+export function updateAdminPaymentSettings(payload) {
+  return request('/api/admin/payment-settings', {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function fetchAdminAuditLogs(query) {
+  return request('/api/admin/audit-logs', { query });
 }

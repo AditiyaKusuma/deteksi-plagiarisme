@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  AlertTriangle,
+  ClipboardList,
   Clock3,
   CreditCard,
   ExternalLink,
@@ -9,6 +11,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Package,
   SlidersHorizontal,
   Users,
   X,
@@ -22,6 +25,7 @@ const router = useRouter();
 const mobileOpen = ref(false);
 const nama = computed(() => auth.session?.nama || 'Admin');
 const email = computed(() => auth.session?.email || '');
+const defaultPasswordWarning = computed(() => Boolean(auth.session?.default_password_warning));
 const avatar = computed(() => initials(nama.value));
 const pageTitle = computed(() => route.meta.title || 'Panel Admin');
 
@@ -30,7 +34,9 @@ const navItems = [
   { name: 'admin-documents', label: 'Dokumen', to: '/admin/dokumen', icon: FolderOpen },
   { name: 'admin-history', label: 'Riwayat Pemeriksaan', to: '/admin/riwayat', icon: Clock3 },
   { name: 'admin-payments', label: 'Pembayaran', to: '/admin/pembayaran', icon: CreditCard },
+  { name: 'admin-plans', label: 'Paket & Rekening', to: '/admin/paket', icon: Package },
   { name: 'admin-ai', label: 'Pengaturan AI', to: '/admin/ai', icon: SlidersHorizontal },
+  { name: 'admin-audit-logs', label: 'Audit Log', to: '/admin/audit-log', icon: ClipboardList },
 ];
 
 function isActive(item) {
@@ -217,6 +223,27 @@ watch(
       </header>
 
       <main class="px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+        <div
+          v-if="defaultPasswordWarning"
+          class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 no-print"
+          role="alert"
+        >
+          <div class="flex items-start gap-2.5">
+            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <p class="text-xs leading-relaxed sm:text-sm">
+              <strong>Peringatan Keamanan:</strong> Akun Administrator masih menggunakan kata sandi bawaan
+              <code class="rounded bg-amber-100 px-1 py-0.5 font-mono text-xs">admin123</code>.
+              Segera ubah kata sandi demi keamanan sistem.
+            </p>
+          </div>
+          <RouterLink
+            to="/profil"
+            class="shrink-0 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700"
+          >
+            Ubah Kata Sandi
+          </RouterLink>
+        </div>
+
         <RouterView />
       </main>
 

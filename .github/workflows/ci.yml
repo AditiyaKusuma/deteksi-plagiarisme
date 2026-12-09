@@ -22,8 +22,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run automated API & security tests
+      - name: Run automated backend API & security tests
         run: npm test
+
+      - name: Run automated frontend unit & component tests
+        run: npm run test:web
+
+      - name: Run ESLint code quality checks
+        run: npm run lint
 
       - name: Build Vue 3 SPA frontend
         run: npm run build

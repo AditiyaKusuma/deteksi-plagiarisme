@@ -10,19 +10,26 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { loadConfig } = require('../backend/config');
+const { loadConfig, strukturUntukJenis } = require('../backend/config');
 const { createDatabase } = require('../backend/db/sqlite');
 const helpers = require('../backend/utils/helpers');
 const security = require('../backend/utils/security');
 const { AppError } = require('../backend/utils/errors');
 const {
   createCorpusSimilarityService,
+  bersihkanTeksUntukAnalisis,
+  ekstrakKataBermakna,
   normalisasiTeks,
   tokenisasiKata,
   hitungHashTeks,
   potongTeksKorpus,
 } = require('../backend/services/corpusSimilarity');
 const { createAiConfigService } = require('../backend/services/aiConfig');
+const { createLlmService } = require('../backend/services/llm');
+const {
+  createExternalReferencesService,
+  ekstrakKueriKunci,
+} = require('../backend/services/externalReferences');
 const { createExtractorService } = require('../backend/services/extractor');
 const { createPaymentService, STATUS_TX } = require('../backend/services/payment');
 const {
@@ -340,6 +347,160 @@ describe('WB-03: White Box — Algoritma Korpus Internal (backend/services/corpu
       'Dokumen Internal (Sumber Disembunyikan)',
     );
   });
+
+  it('WB-03.4: bersihkanTeksUntukAnalisis memangkas Daftar Pustaka & kutipan langsung untuk menghilangkan false positive', () => {
+    const kutipanBersama = '"Kecerdasan buatan merupakan cabang ilmu komputer yang mempelajari otomasi perilaku cerdas pada mesin komputasi modern."';
+    const daftarPustakaBersama = [
+      'Daftar Pustaka',
+      'Russell, S., & Norvig, P. (2021). Artificial Intelligence: A Modern Approach. Pearson Education.',
+      'Goodfellow, I., Bengio, Y., & Courville, A. (2016). Deep Learning. MIT Press.',
+      'Jurafsky, D., & Martin, J. H. (2024). Speech and Language Processing. Stanford University.',
+    ].join('\n');
+
+    const dok1 = [
+      'Penelitian ini membahas sistem informasi manajemen perpustakaan digital untuk sekolah dasar negeri di kota besar.',
+      `Menurut pakar terdahulu, ${kutipanBersama}`,
+      'Pengembangan aplikasi memakai arsitektur web responsif dengan basis data relasional.',
+      '',
+      daftarPustakaBersama,
+    ].join('\n');
+
+    const dok2 = [
+      'Kajian ini berfokus pada optimasi jaringan sensor nirkabel untuk pemantauan kualitas udara di kawasan industri.',
+      `Sejalan dengan definisi tersebut, ${kutipanBersama}`,
+      'Pengujian lapangan dilakukan memakai mikrokontroler hemat daya pada lima titik pengukuran.',
+      '',
+      daftarPustakaBersama,
+    ].join('\n');
+
+    // Uji helper langsung termasuk tanda petik tak berpasangan
+    const teksPetikTakBerpasangan = 'Kalimat awal "kutipan sah pertama" lalu ada "tanda petik tak tertutup sampai akhir kalimat tetap aman.';
+    const cleanedPetik = bersihkanTeksUntukAnalisis(teksPetikTakBerpasangan, {
+      abaikanDaftarPustaka: false,
+      abaikanKutipan: true,
+    });
+    assert.equal(cleanedPetik.jumlah_kutipan_dihapus, 1);
+    assert.ok(cleanedPetik.teks.includes('tetap aman'));
+
+    const svc = createCorpusSimilarityService({
+      db: {
+        listCorpusDocuments: () => [
+          { dokumen_id: 'DOC-FP-1', user_id: 'USR-1', judul: 'Dokumen Pembanding', teks_lengkap: dok1 },
+        ],
+      },
+    });
+
+    // Tanpa pengecualian -> muncul false positive tinggi dari Daftar Pustaka + kutipan langsung
+    const tanpaFilter = svc.analisisKemiripanKorpus({
+      teks: dok2,
+      userId: 'USR-2',
+      abaikanDaftarPustaka: false,
+      abaikanKutipan: false,
+    });
+    assert.ok(tanpaFilter.skor_korpus >= 30, `Seharusnya ada false positive signifikan, dapat ${tanpaFilter.skor_korpus}%`);
+
+    // Dengan pengecualian aktif -> false positive hilang sepenuhnya (0%)
+    const denganFilter = svc.analisisKemiripanKorpus({
+      teks: dok2,
+      userId: 'USR-2',
+      abaikanDaftarPustaka: true,
+      abaikanKutipan: true,
+    });
+    assert.equal(denganFilter.skor_korpus, 0);
+    assert.equal(denganFilter.filter_pengecualian.daftar_pustaka_dipangkas, true);
+    assert.equal(denganFilter.filter_pengecualian.jumlah_kutipan_dihapus, 1);
+  });
+
+  it('WB-03.5: deteksi parafrase ringan menangkap susunan kata berbeda, menolak kalimat pendek (< 6 kata bermakna), dan menjaga revisi_sendiri', () => {
+    const kalimatAsli = 'Penelitian merancang sistem deteksi plagiarisme proposal tugas akhir berbasis kecerdasan buatan meningkatkan integritas akademik mahasiswa perguruan tinggi.';
+    // Susunan kata diparafrase tanpa urutan 4-gram identik agar murni terdeteksi sebagai parafrase
+    const kalimatParafrase = 'Integritas mahasiswa di perguruan tinggi secara akademik ditingkatkan melalui kecerdasan buatan dalam sistem untuk deteksi plagiarisme pada proposal serta tugas akhir penelitian.';
+    const kalimatPendekA = 'Sistem aplikasi web kampus modern.';
+    const kalimatPendekB = 'Kampus modern web aplikasi sistem.';
+
+    assert.ok(ekstrakKataBermakna(kalimatPendekA).length < 6);
+    assert.ok(ekstrakKataBermakna(kalimatParafrase).length >= 6);
+
+    const svc = createCorpusSimilarityService({
+      db: {
+        listCorpusDocuments: () => [
+          { dokumen_id: 'DOC-ORIG', user_id: 'USR-1', judul: 'Asli Orang Lain', teks_lengkap: kalimatAsli },
+          { dokumen_id: 'DOC-SHORT-ORIG', user_id: 'USR-3', judul: 'Kalimat Pendek', teks_lengkap: kalimatPendekA },
+        ],
+      },
+    });
+
+    // Pengguna lain melakukan parafrase -> terdeteksi dengan tipe 'parafrase' & menaikkan skor_korpus
+    const hasilPara = svc.analisisKemiripanKorpus({ teks: kalimatParafrase, userId: 'USR-2' });
+    assert.ok(hasilPara.skor_korpus >= 50, `Skor parafrase seharusnya >= 50%, dapat ${hasilPara.skor_korpus}%`);
+    assert.equal(hasilPara.jumlah_dokumen_cocok, 1);
+    assert.equal(hasilPara.dokumen_cocok[0].dokumen_id, 'DOC-ORIG');
+    assert.equal(hasilPara.dokumen_cocok[0].tipe_kecocokan, 'parafrase');
+    assert.ok(hasilPara.dokumen_cocok[0].kutipan_cocok.some((q) => q.tipe === 'parafrase'));
+
+    // Kalimat pendek (< 6 kata bermakna) TIDAK boleh memicu false positive parafrase
+    const hasilPendek = svc.analisisKemiripanKorpus({ teks: kalimatPendekB, userId: 'USR-2' });
+    assert.equal(hasilPendek.skor_korpus, 0);
+    assert.equal(hasilPendek.jumlah_dokumen_cocok, 0);
+
+    // Pemilik yang sama (USR-1) melakukan parafrase pada dokumennya sendiri -> masuk revisi_sendiri, skor_korpus = 0
+    const hasilSelf = svc.analisisKemiripanKorpus({ teks: kalimatParafrase, userId: 'USR-1' });
+    assert.equal(hasilSelf.skor_korpus, 0);
+    assert.ok(hasilSelf.skor_revisi_sendiri >= 50);
+    assert.equal(hasilSelf.revisi_sendiri.length, 1);
+  });
+
+  it('WB-03.6: cache token/shingle korpus mempercepat evaluasi ulang, mendukung mode async, dan otomatis ter-invalidasi saat dokumen dihapus', async () => {
+    let version = 1;
+    let docs = [
+      {
+        dokumen_id: 'DOC-CACHE-1',
+        user_id: 'USR-1',
+        judul: 'Dokumen Korpus Pertama',
+        teks_lengkap: 'Sistem deteksi plagiarisme proposal tugas akhir berbasis kecerdasan buatan dan perbandingan n-gram korpus internal.',
+      },
+      {
+        dokumen_id: 'DOC-CACHE-2',
+        user_id: 'USR-3',
+        judul: 'Dokumen Korpus Kedua',
+        teks_lengkap: 'Optimasi sistem irigasi tetes berbasis sensor kelembaban tanah pada pertanian hortikultura modern.',
+      },
+    ];
+
+    const mockDb = {
+      listCorpusDocuments: () => docs,
+      getCorpusVersion: () => version,
+    };
+
+    const svc = createCorpusSimilarityService({ db: mockDb });
+    const teksUji = 'Sistem deteksi plagiarisme proposal tugas akhir berbasis kecerdasan buatan dan perbandingan n-gram korpus internal.';
+
+    // Panggilan pertama -> cache miss untuk 2 dokumen
+    const r1 = svc.analisisKemiripanKorpus({ teks: teksUji, userId: 'USR-2' });
+    assert.equal(r1.skor_korpus, 100);
+    const stat1 = svc.getCacheStats();
+    assert.equal(stat1.size, 2);
+    assert.equal(stat1.misses, 2);
+    assert.equal(stat1.hits, 0);
+
+    // Panggilan kedua (mode async non-blocking) -> cache hit untuk 2 dokumen yang sama
+    const r2 = await svc.analisisKemiripanKorpusAsync({ teks: teksUji, userId: 'USR-2' });
+    assert.equal(r2.skor_korpus, 100);
+    const stat2 = svc.getCacheStats();
+    assert.equal(stat2.hits, 2);
+    assert.equal(stat2.misses, 2);
+
+    // Hapus DOC-CACHE-1 dan naikkan corpusVersion -> entri terhapus otomatis dibuang dari cache
+    docs = [docs[1]];
+    version += 1;
+    const r3 = await svc.analisisKemiripanKorpusAsync({ teks: teksUji, userId: 'USR-2' });
+    assert.equal(r3.skor_korpus, 0);
+    assert.equal(svc.getCacheStats().size, 1);
+
+    // Invalidasi manual juga membersihkan cache
+    svc.invalidateCache('DOC-CACHE-2');
+    assert.equal(svc.getCacheStats().size, 0);
+  });
 });
 
 /* ============================================================================
@@ -415,6 +576,35 @@ describe('WB-04: White Box — Konfigurasi AI & Klasifikasi Skor (backend/servic
 
     aiSvc.updateKonfigAi({ aktif: false, apiKey: null }, 'admin@example.com');
     assert.equal(savedConfig.apiKey, '');
+  });
+
+  it('WB-04.3: batas timeout LLM (5-120 detik / 1000-120000 ms) tidak dipotong paksa pada 30000 ms', () => {
+    // Validasi loadConfig LLM_TIMEOUT_MS
+    assert.equal(loadConfig({ LLM_TIMEOUT_MS: '' }).LLM_TIMEOUT_MS, 60000);
+    assert.equal(loadConfig({ LLM_TIMEOUT_MS: '500' }).LLM_TIMEOUT_MS, 1000);
+    assert.equal(loadConfig({ LLM_TIMEOUT_MS: '90000' }).LLM_TIMEOUT_MS, 90000);
+    assert.equal(loadConfig({ LLM_TIMEOUT_MS: '120000' }).LLM_TIMEOUT_MS, 120000);
+    assert.equal(loadConfig({ LLM_TIMEOUT_MS: '999999' }).LLM_TIMEOUT_MS, 120000);
+
+    // Validasi konfigLlm().timeoutMs mengikuti timeoutDetik * 1000 pada rentang 5000-120000 ms
+    savedConfig = null;
+    const cfg90 = loadConfig({ LLM_TIMEOUT_MS: '90000' });
+    const ai90 = createAiConfigService({ config: cfg90, db: mockDb });
+    assert.equal(ai90.konfigAiBawaan().timeout, 90);
+    assert.equal(ai90.konfigLlm().timeoutDetik, 90);
+    assert.equal(ai90.konfigLlm().timeoutMs, 90000);
+
+    aiSvc.updateKonfigAi({ timeout: 75 }, 'admin@example.com');
+    assert.equal(aiSvc.konfigLlm().timeoutDetik, 75);
+    assert.equal(aiSvc.konfigLlm().timeoutMs, 75000);
+
+    aiSvc.updateKonfigAi({ timeout: 120 }, 'admin@example.com');
+    assert.equal(aiSvc.konfigLlm().timeoutDetik, 120);
+    assert.equal(aiSvc.konfigLlm().timeoutMs, 120000);
+
+    aiSvc.updateKonfigAi({ timeout: 5 }, 'admin@example.com');
+    assert.equal(aiSvc.konfigLlm().timeoutDetik, 5);
+    assert.equal(aiSvc.konfigLlm().timeoutMs, 5000);
   });
 });
 
@@ -703,6 +893,105 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     assert.equal(stAdmin.is_admin, true);
     assert.equal(stAdmin.unlimited, true);
   });
+
+  it('WB-06.5: expireOverdueTransactions otomatis kedaluwarsa pending lewat waktu, menjaga waiting_verification, tolak upload/approve, dan cegah duplikat pending', async () => {
+    const admin = { id: 'USR-ADM', email: 'admin@example.com', peran: config.PERAN_ADMIN };
+    const lampau = new Date(Date.now() - 3600_000).toISOString();
+    const masaDepan = new Date(Date.now() + 3600_000).toISOString();
+    const sekarangIso = new Date().toISOString();
+
+    // 1. Transaksi pending melewati kadaluarsa_pada -> harus berubah jadi expired
+    const txOverdue = db.createTransaction({
+      id: 'INV-20261206-WBEXP001',
+      user_id: mhsUser.id,
+      paket_kode: 'premium_bulanan',
+      paket_nama: 'Premium Bulanan',
+      nominal: 25000,
+      durasi_hari: 30,
+      metode: 'manual',
+      status: STATUS_TX.PENDING,
+      kadaluarsa_pada: lampau,
+      created_at: lampau,
+      updated_at: lampau,
+    });
+
+    // 2. Transaksi waiting_verification yang sudah punya bukti walau lewat kadaluarsa_pada -> TIDAK boleh hangus
+    const txWaiting = db.createTransaction({
+      id: 'INV-20261206-WBWAIT01',
+      user_id: mhsUser.id,
+      paket_kode: 'premium_bulanan',
+      paket_nama: 'Premium Bulanan',
+      nominal: 25000,
+      durasi_hari: 30,
+      metode: 'manual',
+      status: STATUS_TX.WAITING_VERIFICATION,
+      bukti_nama_asli: 'bukti.png',
+      bukti_tersimpan: 'bukti-tersimpan.png',
+      bukti_mime: 'image/png',
+      bukti_ukuran_byte: 128,
+      kadaluarsa_pada: lampau,
+      created_at: lampau,
+      updated_at: lampau,
+    });
+
+    // 3. Transaksi pending masih dalam batas waktu -> tetap pending
+    const txFuture = db.createTransaction({
+      id: 'INV-20261206-WBFUT001',
+      user_id: mhsUser.id,
+      paket_kode: 'premium_semester',
+      paket_nama: 'Premium Semester',
+      nominal: 100000,
+      durasi_hari: 180,
+      metode: 'manual',
+      status: STATUS_TX.PENDING,
+      kadaluarsa_pada: masaDepan,
+      created_at: sekarangIso,
+      updated_at: sekarangIso,
+    });
+
+    const jumlahExpired = paymentSvc.expireOverdueTransactions({ userId: mhsUser.id });
+    assert.equal(jumlahExpired, 1);
+    assert.equal(db.findTransactionById(txOverdue.id).status, STATUS_TX.EXPIRED);
+    assert.equal(db.findTransactionById(txWaiting.id).status, STATUS_TX.WAITING_VERIFICATION);
+    assert.equal(db.findTransactionById(txFuture.id).status, STATUS_TX.PENDING);
+
+    // 4. Upload bukti pada transaksi expired (termasuk yang baru lewat waktu) -> AppError 400 TRANSACTION_EXPIRED
+    const txOverdue2 = db.createTransaction({
+      id: 'INV-20261206-WBEXP002',
+      user_id: mhsUser.id,
+      paket_kode: 'premium_bulanan',
+      paket_nama: 'Premium Bulanan',
+      nominal: 25000,
+      durasi_hari: 30,
+      metode: 'manual',
+      status: STATUS_TX.PENDING,
+      kadaluarsa_pada: lampau,
+      created_at: lampau,
+      updated_at: lampau,
+    });
+    assert.throws(
+      () => paymentSvc.uploadManualProof(mhsUser, txOverdue2.id, { size: 16, originalname: 'a.png', path: '' }, ''),
+      (err) => err instanceof AppError && err.statusCode === 400 && err.detail?.code === 'TRANSACTION_EXPIRED',
+    );
+    assert.equal(db.findTransactionById(txOverdue2.id).status, STATUS_TX.EXPIRED);
+
+    // 5. Admin approve transaksi expired -> AppError 400 TRANSACTION_EXPIRED
+    assert.throws(
+      () => paymentSvc.verifyManualTransaction(admin, txOverdue2.id, { aksi: 'approve' }),
+      (err) => err instanceof AppError && err.statusCode === 400 && err.detail?.code === 'TRANSACTION_EXPIRED',
+    );
+
+    // 6. Cegah duplikat pending untuk paket yang sama (txFuture masih pending untuk premium_semester -> 409)
+    await assert.rejects(
+      () => paymentSvc.createCheckout(mhsUser, { paket_kode: 'premium_semester', metode: 'manual' }),
+      (err) => err instanceof AppError && err.statusCode === 409 && err.detail?.code === 'DUPLICATE_PENDING_TRANSACTION',
+    );
+
+    // 7. Setelah txFuture dibatalkan, checkout baru untuk premium_semester diizinkan
+    paymentSvc.cancelTransaction(mhsUser, txFuture.id);
+    const coBaru = await paymentSvc.createCheckout(mhsUser, { paket_kode: 'premium_semester', metode: 'manual' });
+    assert.equal(coBaru.transaction.status, STATUS_TX.PENDING);
+  });
 });
 
 /* ============================================================================
@@ -816,5 +1105,379 @@ describe('WB-07: White Box — Middleware Auth & Rate Limiter', () => {
     limiter(req, r4, () => { passed += 1; });
     assert.equal(passed, 3);
     limiter.stop();
+  });
+});
+
+/* ============================================================================
+ * WB-08: White Box Testing — Struktur Dokumen Proposal vs Laporan TA
+ * ========================================================================== */
+describe('WB-08: White Box — Struktur Dokumen Proposal (5 bagian) vs Laporan TA (8 bagian)', () => {
+  const cfg = loadConfig();
+  const mockDb = { getAiConfig: () => null, hasAiConfig: () => false, saveAiConfig: () => {} };
+  const aiConfigService = createAiConfigService({ config: cfg, db: mockDb });
+  const extractorService = createExtractorService(cfg);
+  const llmService = createLlmService({ config: cfg, aiConfigService, extractorService });
+
+  it('WB-08.1: strukturUntukJenis membedakan Proposal (5 bagian) dan Laporan Tugas Akhir (8 bagian)', () => {
+    const proposal = strukturUntukJenis('Proposal Tugas Akhir');
+    assert.deepEqual(proposal, [
+      'Cover / Halaman Judul',
+      'Bab I Pendahuluan',
+      'Bab II Tinjauan Pustaka',
+      'Bab III Metodologi',
+      'Daftar Pustaka',
+    ]);
+
+    const laporan = strukturUntukJenis('Laporan Tugas Akhir');
+    assert.deepEqual(laporan, [
+      'Cover / Halaman Judul',
+      'Abstrak',
+      'Bab I Pendahuluan',
+      'Bab II Tinjauan Pustaka',
+      'Bab III Metodologi',
+      'Bab IV Hasil dan Pembahasan',
+      'Bab V Kesimpulan dan Saran',
+      'Daftar Pustaka',
+    ]);
+
+    // Varian alias input
+    assert.equal(strukturUntukJenis('proposal').length, 5);
+    assert.equal(strukturUntukJenis('skripsi').length, 8);
+    assert.equal(strukturUntukJenis('Tugas Akhir').length, 8);
+  });
+
+  it('WB-08.2: promptSistem, normalisasiHasilLLM, bagianKurangLengkap, dan simulasikanAnalisis adaptif terhadap jenis dokumen', () => {
+    const promptProposal = llmService.promptSistem('Proposal Tugas Akhir', {
+      abaikanDaftarPustaka: true,
+      abaikanKutipan: true,
+    });
+    assert.ok(promptProposal.includes('Daftar Pustaka'));
+    assert.ok(!promptProposal.includes('Bab IV Hasil dan Pembahasan'));
+    assert.ok(promptProposal.includes('Abaikan isi bagian Daftar Pustaka'));
+    assert.ok(promptProposal.includes('Abaikan kutipan langsung'));
+
+    const promptLaporan = llmService.promptSistem('Laporan Tugas Akhir');
+    assert.ok(promptLaporan.includes('Abstrak'));
+    assert.ok(promptLaporan.includes('Bab IV Hasil dan Pembahasan'));
+    assert.ok(promptLaporan.includes('Bab V Kesimpulan dan Saran'));
+    assert.ok(promptLaporan.includes('Daftar Pustaka'));
+
+    // Normalisasi alias Laporan Tugas Akhir (8 bagian)
+    const normLaporan = llmService.normalisasiHasilLLM({
+      overall_similarity_score: 18,
+      structure_analysis: {
+        cover: true,
+        abstract: true,
+        'bab 1': true,
+        'landasan teori': true,
+        metodologi: true,
+        'hasil penelitian': true,
+        penutup: false,
+        referensi: true,
+      },
+      flagged_passages: [],
+    }, 'Laporan Tugas Akhir');
+    assert.equal(Object.keys(normLaporan.structure_analysis).length, 8);
+    assert.equal(normLaporan.structure_analysis.Abstrak, true);
+    assert.equal(normLaporan.structure_analysis['Bab IV Hasil dan Pembahasan'], true);
+    assert.equal(normLaporan.structure_analysis['Bab V Kesimpulan dan Saran'], false);
+    assert.equal(normLaporan.structure_analysis['Daftar Pustaka'], true);
+
+    // Deteksi bagian kurang lengkap untuk Laporan
+    const kurang = llmService.bagianKurangLengkap({
+      overall_similarity_score: 10,
+      structure_analysis: { cover: true, 'bab i': true },
+      flagged_passages: [],
+    }, 'Laporan Tugas Akhir');
+    assert.ok(kurang.includes('structure_analysis["Abstrak"]'));
+    assert.ok(kurang.includes('structure_analysis["Bab IV Hasil dan Pembahasan"]'));
+    assert.ok(kurang.includes('structure_analysis["Daftar Pustaka"]'));
+
+    // Simulasi menghasilkan 5 kunci untuk Proposal & 8 kunci untuk Laporan
+    assert.equal(Object.keys(llmService.simulasikanAnalisis('Proposal Tugas Akhir').structure_analysis).length, 5);
+    assert.equal(Object.keys(llmService.simulasikanAnalisis('Laporan Tugas Akhir').structure_analysis).length, 8);
+  });
+});
+
+/* ============================================================================
+ * WB-09: White Box Testing — Referensi Akademik Terbuka (Crossref / OpenAlex)
+ * ========================================================================== */
+describe('WB-09: White Box — Service Referensi Akademik Eksternal (backend/services/externalReferences.js)', () => {
+  const baseCfg = loadConfig({
+    EXTERNAL_REF_CHECK_ENABLED: 'true',
+    EXTERNAL_REF_PROVIDER: 'crossref',
+    EXTERNAL_REF_TIMEOUT_MS: '2000',
+  });
+
+  it('WB-09.1: ekstrakKueriKunci menghasilkan 1-3 frasa kunci dan mode nonaktif tidak memanggil jaringan', async () => {
+    const kueri = ekstrakKueriKunci({
+      judul: 'Deteksi Plagiarisme Proposal Tugas Akhir Menggunakan Large Language Model',
+      teks: [
+        'Bab I Pendahuluan.',
+        'Penelitian ini merancang metode deteksi kemiripan dokumen akademik menggunakan kecerdasan buatan dan n-gram shingling.',
+        'Evaluasi dilakukan terhadap kumpulan skripsi mahasiswa informatika untuk mengukur presisi serta recall deteksi parafrase.',
+      ].join('\n'),
+    });
+    assert.ok(kueri.length >= 2 && kueri.length <= 3);
+
+    let dipanggil = 0;
+    const svc = createExternalReferencesService({
+      config: baseCfg,
+      fetchImpl: async () => { dipanggil += 1; return { ok: true, json: async () => ({}) }; },
+    });
+    const off = await svc.cariReferensiEksternal({
+      judul: 'Deteksi Plagiarisme Proposal',
+      teks: 'Isi dokumen panjang untuk pengujian.',
+      enabled: false,
+    });
+    assert.equal(off.aktif, false);
+    assert.equal(off.status, 'nonaktif');
+    assert.equal(dipanggil, 0);
+  });
+
+  it('WB-09.2: mock Crossref & OpenAlex sukses mengembalikan daftar publikasi terdeduplikasi beserta relevansi', async () => {
+    const mockCrossrefFetch = async () => ({
+      ok: true,
+      json: async () => ({
+        message: {
+          items: [
+            {
+              DOI: '10.1000/plag-llm-2024',
+              title: ['Deteksi Plagiarisme Dokumen Akademik Menggunakan Large Language Model'],
+              author: [{ given: 'Budi', family: 'Santoso' }, { given: 'Ani', family: 'Wijaya' }],
+              issued: { 'date-parts': [[2024]] },
+              'container-title': ['Jurnal Informatika Nusantara'],
+              URL: 'https://doi.org/10.1000/plag-llm-2024',
+            },
+            {
+              DOI: '10.1000/tidak-relevan',
+              title: ['Pertanian Padi Organik Dataran Rendah'],
+              author: [{ given: 'Tono', family: 'S' }],
+              issued: { 'date-parts': [[2020]] },
+            },
+          ],
+        },
+      }),
+    });
+
+    const svcCrossref = createExternalReferencesService({
+      config: baseCfg,
+      fetchImpl: mockCrossrefFetch,
+    });
+    const resCr = await svcCrossref.cariReferensiEksternal({
+      judul: 'Deteksi Plagiarisme Dokumen Akademik Menggunakan Large Language Model',
+      teks: 'Sistem deteksi plagiarisme dokumen akademik memanfaatkan kecerdasan buatan dan Large Language Model.',
+      provider: 'crossref',
+    });
+    assert.equal(resCr.status, 'berhasil');
+    assert.equal(resCr.penyedia, 'crossref');
+    assert.equal(resCr.referensi.length, 1);
+    assert.equal(resCr.referensi[0].doi, '10.1000/plag-llm-2024');
+    assert.equal(resCr.referensi[0].penulis, 'Budi Santoso, Ani Wijaya');
+    assert.equal(resCr.referensi[0].tahun, 2024);
+    assert.equal(resCr.referensi[0].sumber, 'Crossref');
+    assert.ok(resCr.referensi[0].skor_relevansi >= 60);
+
+    // Uji OpenAlex parser + mode auto fallback dari Crossref gagal -> OpenAlex sukses
+    const mockFallbackFetch = async (url) => {
+      if (String(url).includes('crossref')) {
+        throw new Error('Crossref down');
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          results: [
+            {
+              id: 'https://openalex.org/W123456',
+              doi: 'https://doi.org/10.2000/openalex-plag',
+              title: 'Plagiarisme Proposal Tugas Akhir Berbasis Kecerdasan Buatan',
+              publication_year: 2025,
+              authorships: [{ author: { display_name: 'Siti Rahma' } }],
+              primary_location: {
+                landing_page_url: 'https://example.edu/paper/123',
+                source: { display_name: 'Open Journal of Computing' },
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const svcAuto = createExternalReferencesService({
+      config: baseCfg,
+      fetchImpl: mockFallbackFetch,
+    });
+    const resAuto = await svcAuto.cariReferensiEksternal({
+      judul: 'Plagiarisme Proposal Tugas Akhir Berbasis Kecerdasan Buatan',
+      teks: 'Analisis plagiarisme proposal tugas akhir berbasis kecerdasan buatan pada perguruan tinggi.',
+      provider: 'auto',
+    });
+    assert.equal(resAuto.status, 'berhasil');
+    assert.equal(resAuto.penyedia, 'openalex');
+    assert.equal(resAuto.referensi.length, 1);
+    assert.equal(resAuto.referensi[0].sumber, 'OpenAlex');
+    assert.equal(resAuto.referensi[0].doi, '10.2000/openalex-plag');
+    assert.equal(resAuto.referensi[0].tahun, 2025);
+  });
+
+  it('WB-09.3: fallback aman non-blocking saat error jaringan maupun timeout', async () => {
+    const svcErr = createExternalReferencesService({
+      config: baseCfg,
+      fetchImpl: async () => { throw new Error('ENOTFOUND api.crossref.org'); },
+    });
+    const resErr = await svcErr.cariReferensiEksternal({
+      judul: 'Deteksi Plagiarisme Proposal Tugas Akhir',
+      teks: 'Pengujian ketahanan layanan referensi akademik eksternal saat jaringan offline.',
+    });
+    assert.equal(resErr.aktif, true);
+    assert.equal(resErr.status, 'gagal_non_blocking');
+    assert.deepEqual(resErr.referensi, []);
+    assert.ok(resErr.catatan.includes('Analisis utama tetap berhasil'));
+
+    const svcTimeout = createExternalReferencesService({
+      config: baseCfg,
+      fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        });
+      }),
+    });
+    const resTimeout = await svcTimeout.cariReferensiEksternal({
+      judul: 'Deteksi Plagiarisme Proposal Tugas Akhir',
+      teks: 'Pengujian batas waktu singkat agar unggahan dokumen tidak pernah macet.',
+      timeoutMs: 250,
+    });
+    assert.equal(resTimeout.aktif, true);
+    assert.equal(resTimeout.status, 'timeout_non_blocking');
+    assert.deepEqual(resTimeout.referensi, []);
+  });
+});
+
+/* ============================================================================
+ * WB-10: White Box Testing — SQLite Query, Filter, Aggregation & Pagination
+ * ========================================================================== */
+describe('WB-10: White Box — SQLite queryResults, Agregasi & Pagination (backend/db/sqlite.js)', () => {
+  let tmpDir;
+  let db;
+  let cfg;
+
+  before(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-wb-sql-'));
+    cfg = loadConfig({ DATA_DIR: tmpDir });
+    db = createDatabase(cfg);
+
+    const sampel = [
+      {
+        id: 'PLG-20261201-00000001',
+        created_at: '2026-12-01T10:00:00.000Z',
+        overall_similarity_score: 15,
+        classification_level: 'Rendah',
+        analysis_engine: 'simulasi',
+        structure_analysis: { 'Cover / Halaman Judul': true, 'Daftar Pustaka': true },
+        flagged_passages: [],
+        document_metadata: {
+          user_id: 'USR-A', user_email: 'a@e.com', nim: '11240001', nama: 'Andi',
+          judul: 'Proposal Sistem Informasi Akademik', jenis_dokumen: 'Proposal Tugas Akhir',
+        },
+        berkas: { nama_asli: 'si-akademik.pdf', nama_tersimpan: 'f1.pdf', ukuran_byte: 1000, ukuran: '1000 B' },
+      },
+      {
+        id: 'PLG-20261203-00000002',
+        created_at: '2026-12-03T10:00:00.000Z',
+        overall_similarity_score: 35,
+        classification_level: 'Sedang',
+        analysis_engine: 'simulasi',
+        structure_analysis: { 'Cover / Halaman Judul': true, Abstrak: true },
+        flagged_passages: [{ text: 'Kutipan sedang', similarity_percentage: 35, source_reference: 'Sumber A' }],
+        document_metadata: {
+          user_id: 'USR-A', user_email: 'a@e.com', nim: '11240001', nama: 'Andi',
+          judul: 'Laporan Akhir Deteksi Plagiarisme', jenis_dokumen: 'Laporan Tugas Akhir',
+        },
+        berkas: { nama_asli: 'laporan-plag.pdf', nama_tersimpan: 'f2.pdf', ukuran_byte: 2500, ukuran: '2.4 KB' },
+      },
+      {
+        id: 'PLG-20261205-00000003',
+        created_at: '2026-12-05T10:00:00.000Z',
+        overall_similarity_score: 72,
+        classification_level: 'Tinggi',
+        analysis_engine: 'simulasi',
+        structure_analysis: { 'Cover / Halaman Judul': true },
+        flagged_passages: [
+          { text: 'Kutipan tinggi 1', similarity_percentage: 80, source_reference: 'Sumber B' },
+          { text: 'Kutipan tinggi 2', similarity_percentage: 65, source_reference: 'Sumber C' },
+        ],
+        document_metadata: {
+          user_id: 'USR-B', user_email: 'b@e.com', nim: '11240002', nama: 'Budi',
+          judul: 'Laporan Akhir Jaringan Komputer', jenis_dokumen: 'Laporan Tugas Akhir',
+        },
+        berkas: { nama_asli: 'jaringan.pdf', nama_tersimpan: 'f3.pdf', ukuran_byte: 4000, ukuran: '3.9 KB' },
+      },
+    ];
+    for (const item of sampel) db.insertResult(item);
+  });
+
+  after(() => {
+    if (db) db.close();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('WB-10.1: queryResults melakukan filter, pencarian q, rentang tanggal, paging, dan isolasi user langsung di SQL', () => {
+    // Isolasi user non-admin (USR-A hanya melihat 2 miliknya)
+    const userA = { id: 'USR-A', peran: cfg.PERAN_MAHASISWA };
+    const resA = db.queryResults({ limit: 1, offset: 0 }, userA);
+    assert.equal(resA.total, 2);
+    assert.equal(resA.data.length, 1);
+    assert.equal(resA.data[0].id, 'PLG-20261203-00000002');
+    assert.equal(resA.data[0].flagged_passages.length, 1);
+
+    const resAPage2 = db.queryResults({ limit: 1, offset: 1 }, userA);
+    assert.equal(resAPage2.total, 2);
+    assert.equal(resAPage2.data.length, 1);
+    assert.equal(resAPage2.data[0].id, 'PLG-20261201-00000001');
+
+    // Admin melihat seluruh 3 rekaman, filter tanggal dari/sampai + pencarian q + klasifikasi
+    const admin = { id: 'USR-ADMIN', peran: cfg.PERAN_ADMIN };
+    const byDate = db.queryResults({ dari: '2026-12-02', sampai: '2026-12-04' }, admin);
+    assert.equal(byDate.total, 1);
+    assert.equal(byDate.data[0].id, 'PLG-20261203-00000002');
+
+    const bySearch = db.queryResults({ q: 'Jaringan' }, admin);
+    assert.equal(bySearch.total, 1);
+    assert.equal(bySearch.data[0].id, 'PLG-20261205-00000003');
+    assert.equal(bySearch.data[0].flagged_passages.length, 2);
+
+    const byLevel = db.queryResults({ klasifikasi: 'Tinggi' }, admin);
+    assert.equal(byLevel.total, 1);
+    assert.equal(byLevel.data[0].overall_similarity_score, 72);
+
+    const sortedAsc = db.queryResults({ sort: 'skor-asc' }, admin);
+    assert.deepEqual(sortedAsc.data.map((r) => r.overall_similarity_score), [15, 35, 72]);
+  });
+
+  it('WB-10.2: getHistorySummary, queryAdminDocuments, queryAdminUsers & getUserActivityStats mengagregasi akurat di SQL', () => {
+    const sum = db.getHistorySummary();
+    assert.equal(sum.total, 3);
+    assert.equal(sum.dokumen_unik, 3);
+    assert.equal(sum.ringkasan_klasifikasi.Rendah, 1);
+    assert.equal(sum.ringkasan_klasifikasi.Sedang, 1);
+    assert.equal(sum.ringkasan_klasifikasi.Tinggi, 1);
+    assert.equal(sum.rata_rata_skor, Math.round((15 + 35 + 72) / 3));
+
+    const docsPage = db.queryAdminDocuments({ jenis_dokumen: 'laporan', limit: 1, offset: 0 });
+    assert.equal(docsPage.total, 2);
+    assert.equal(docsPage.data.length, 1);
+    assert.equal(docsPage.jumlah_byte_total, 6500);
+    assert.equal(docsPage.ringkasan.diperiksa, 2);
+    assert.equal(docsPage.data[0].jumlah_temuan, 2);
+
+    const actStats = db.getUserActivityStats();
+    assert.equal(actStats.length, 2);
+
+    const usersPage = db.queryAdminUsers({ limit: 1, offset: 0, urut: 'nama' });
+    assert.equal(usersPage.total, 2); // 2 seeded accounts
+    assert.equal(usersPage.data.length, 1);
+    assert.equal(usersPage.ringkasan.total_dokumen, 3);
   });
 });

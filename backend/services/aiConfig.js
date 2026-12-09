@@ -14,7 +14,7 @@ function createAiConfigService({ config, db }) {
       apiKey: '',
       suhu: config.LLM_TEMPERATURE,
       maxToken: 4096,
-      timeout: Math.round(config.LLM_TIMEOUT_MS / 1000),
+      timeout: batasiAngka(Math.round(config.LLM_TIMEOUT_MS / 1000), 5, 120),
       ambangTinggi: 50,
       ambangSedang: 20,
       maksUkuran: config.MAKS_UKURAN_BAWAAN_MB,
@@ -64,7 +64,7 @@ function createAiConfigService({ config, db }) {
       suhu: batasiAngka(keAngka(konfigAi.suhu, config.LLM_TEMPERATURE), 0, 1),
       maxToken: batasiAngka(keAngka(konfigAi.maxToken, 4096), 256, 32000),
       timeoutDetik,
-      timeoutMs: Math.min(Math.round(timeoutDetik * 1000), 30000),
+      timeoutMs: Math.round(timeoutDetik * 1000),
       ambangTinggi: batasiAngka(keAngka(konfigAi.ambangTinggi, 50), 1, 100),
       ambangSedang: batasiAngka(keAngka(konfigAi.ambangSedang, 20), 0, 100),
       maksUkuranMb: batasiAngka(

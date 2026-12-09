@@ -63,7 +63,7 @@ function stopServer(server) {
 async function fetchJson(url, options = {}) {
   const res = await fetch(url, options);
   const text = await res.text();
-  let json = null;
+  let json;
   try {
     json = text ? JSON.parse(text) : null;
   } catch {
@@ -554,12 +554,22 @@ describe('Black Box Testing — EP, BVA, Decision Table & State Transition (HTTP
         body: JSON.stringify({ aksi: 'approve' }),
       })).status, 400);
 
-      // 8. Transisi pending -> cancelled pada invoice baru
+      // 8. Transisi pending -> cancelled pada invoice baru (+ cegah duplikat pending -> 409)
       const co2 = await fetchJson(`${baseUrl}/api/payments/checkout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mhsToken}` },
         body: JSON.stringify({ paket_kode: 'premium_semester', metode: 'manual' }),
       });
+      assert.equal(co2.status, 201);
+
+      const dupPending = await fetchJson(`${baseUrl}/api/payments/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mhsToken}` },
+        body: JSON.stringify({ paket_kode: 'premium_semester', metode: 'manual' }),
+      });
+      assert.equal(dupPending.status, 409);
+      assert.equal(dupPending.json.detail.code, 'DUPLICATE_PENDING_TRANSACTION');
+
       const resCancel = await fetchJson(`${baseUrl}/api/payments/${co2.json.transaction.id}/cancel`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${mhsToken}` },
@@ -609,11 +619,14 @@ describe('Black Box Testing — EP, BVA, Decision Table & State Transition (HTTP
       assert.equal((await postAi({ maxToken: 256 })).status, 200);
       assert.equal((await postAi({ maxToken: 32000 })).status, 200);
 
-      // timeout BVA: 4 (400), 121 (400), 5 & 120 (200)
+      // timeout BVA: 4 (400), 121 (400), 5 & 120 (200) + pastikan /api/health tidak meng-clamp ke 30000 ms
       assert.equal((await postAi({ timeout: 4 })).status, 400);
       assert.equal((await postAi({ timeout: 121 })).status, 400);
       assert.equal((await postAi({ timeout: 5 })).status, 200);
       assert.equal((await postAi({ timeout: 120 })).status, 200);
+      const health120 = await fetchJson(`${baseUrl}/api/health`);
+      assert.equal(health120.status, 200);
+      assert.equal(health120.json.llm.timeout_ms, 120000);
 
       // ambangTinggi <= ambangSedang -> 400
       assert.equal((await postAi({ ambangSedang: 50, ambangTinggi: 50 })).status, 400);
@@ -654,6 +667,54 @@ describe('Black Box Testing — EP, BVA, Decision Table & State Transition (HTTP
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
         body: JSON.stringify({ status: 'Nonaktif' }),
       })).status, 404);
+    });
+
+    it('BB-ADM-04 [EP]: Mode simpanRiwayat=false mengembalikan riwayat_tersimpan=false, tidak menyimpan ke DB, dan menghapus berkas di uploads/', async () => {
+      const setOff = await fetchJson(`${baseUrl}/api/admin/ai-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ simpanRiwayat: false }),
+      });
+      assert.equal(setOff.status, 200);
+      assert.equal(setOff.json.config.simpanRiwayat, false);
+
+      const uploadDir = path.join(tmpDir, 'uploads');
+      const filesBefore = fs.readdirSync(uploadDir).filter((f) => f !== 'proofs');
+
+      const pdf = buatPdfMinimal(
+        'Proposal pengujian mode tanpa simpan riwayat agar berkas sementara dibersihkan otomatis dari server.',
+      );
+      const up = await fetchJson(`${baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${mhsToken}` },
+        body: buatFormUpload({
+          buffer: pdf,
+          filename: 'tanpa-riwayat.pdf',
+          fields: { judul: 'Uji Mode Tanpa Simpan Riwayat' },
+        }),
+      });
+      assert.equal(up.status, 201);
+      assert.equal(up.json.riwayat_tersimpan, false);
+      assert.equal(up.json.berkas.nama_tersimpan, null);
+      assert.equal(up.json.berkas.nama_asli, 'tanpa-riwayat.pdf');
+
+      // Hasil tidak ada di server (/api/results/:id -> 404) dan tidak ada file yatim baru di uploads/
+      const detail = await fetchJson(`${baseUrl}/api/results/${up.json.id}`, {
+        headers: { Authorization: `Bearer ${mhsToken}` },
+      });
+      assert.equal(detail.status, 404);
+
+      const filesAfter = fs.readdirSync(uploadDir).filter((f) => f !== 'proofs');
+      assert.deepEqual(filesAfter, filesBefore);
+
+      // Kembalikan simpanRiwayat=true
+      const setOn = await fetchJson(`${baseUrl}/api/admin/ai-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ simpanRiwayat: true }),
+      });
+      assert.equal(setOn.status, 200);
+      assert.equal(setOn.json.config.simpanRiwayat, true);
     });
   });
 });

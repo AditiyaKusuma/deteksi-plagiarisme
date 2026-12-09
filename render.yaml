@@ -18,6 +18,16 @@ services:
         generateValue: true
       - key: AUTH_TTL_JAM
         value: "12"
+      - key: APP_PUBLIC_URL
+        sync: false
+      - key: EMAIL_VERIFICATION_REQUIRED
+        value: "false"
+      - key: SEED_ADMIN_EMAIL
+        value: admin@example.com
+      - key: SEED_ADMIN_PASSWORD
+        sync: false
+      - key: SEED_DEMO_USERS
+        value: "false"
       - key: CORS_ORIGIN
         sync: false
       - key: LLM_API_KEY
@@ -29,7 +39,7 @@ services:
       - key: LLM_BASE_URL
         value: https://generativelanguage.googleapis.com/v1beta
       - key: LLM_TIMEOUT_MS
-        value: "30000"
+        value: "60000"
       - key: LLM_MAX_KATA
         value: "8000"
       - key: LLM_TEMPERATURE
@@ -62,3 +72,9 @@ services:
         value: "QRIS / DANA / GoPay: 0812-3456-7890"
       - key: PAYMENT_EXPIRY_HOURS
         value: "24"
+      - key: EXTERNAL_REF_CHECK_ENABLED
+        value: "true"
+      - key: EXTERNAL_REF_PROVIDER
+        value: crossref
+      - key: EXTERNAL_REF_TIMEOUT_MS
+        value: "4500"

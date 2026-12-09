@@ -16,7 +16,7 @@ import PageHeader from '@/components/PageHeader.vue';
 import UiAlert from '@/components/UiAlert.vue';
 import LoadingState from '@/components/LoadingState.vue';
 import { fetchProfile, updateProfile, updatePassword, errorMessage } from '@/lib/api';
-import { syncSessionUser, setSessionToken } from '@/stores/auth';
+import { syncSessionUser } from '@/stores/auth';
 import { formatDateTimeShort } from '@/lib/format';
 import { btn, badge, inputClass } from '@/lib/ui';
 
@@ -113,10 +113,11 @@ async function submitPassword() {
       current_password: passForm.value.current,
       new_password: passForm.value.next,
     });
-    if (res?.token) setSessionToken(res.token);
     if (res?.user) {
       user.value = res.user;
-      syncSessionUser(res.user);
+      syncSessionUser(res.user, {
+        default_password_warning: res.default_password_warning === true,
+      });
     }
     passForm.value = { current: '', next: '', confirm: '' };
     passAlert.value = {

@@ -373,9 +373,14 @@ async function testConnection() {
   testing.value = true;
 
   try {
+    const activeTimeoutSec = Math.max(
+      numberOr(savedConfig.value?.timeout, 0),
+      numberOr(form.timeout, 60),
+    );
+    const requestTimeoutMs = Math.max(45000, Math.round((activeTimeoutSec + 15) * 1000));
     const response = await request('/api/admin/ai-config/test', {
       method: 'POST',
-      timeout: 45000,
+      timeout: requestTimeoutMs,
     });
 
     connectionStatus.value = 'Terhubung';

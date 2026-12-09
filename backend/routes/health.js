@@ -11,11 +11,20 @@ function createHealthRouter({ config, db, aiConfigService, paymentService }) {
     const siap = aiConfigService.llmSiap();
     const payCfg = paymentService ? paymentService.getPublicPaymentConfig() : null;
 
+    const isVercel = Boolean(config.IS_VERCEL);
+
     res.json({
       status: 'success',
       service: pkg.name || 'deteksi-plagiarisme-api',
       version: pkg.version || '0.7.0',
       storage: 'sqlite',
+      storage_persistent: !isVercel,
+      storage_mode: isVercel ? 'ephemeral-tmp' : 'persistent-disk',
+      peringatan_penyimpanan: isVercel
+        ? 'Aplikasi berjalan di lingkungan serverless Vercel dengan DATA_DIR pada penyimpanan sementara (/tmp). '
+          + 'Database SQLite dan berkas unggahan dapat terhapus sewaktu cold start atau redeploy. '
+          + 'Untuk produksi penuh, gunakan Docker, Render Persistent Disk (render.yaml), atau VPS.'
+        : null,
       progress: siap ? '50% (analisis LLM nyata)' : '30% (LLM belum dikonfigurasi)',
       analysis_engine: siap
         ? `llm-${k.penyedia}-v1 (${k.model})`

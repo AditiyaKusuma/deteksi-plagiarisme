@@ -69,22 +69,43 @@
   }
 }
 
+@page {
+  size: A4 portrait;
+  margin: 14mm 14mm 16mm 14mm;
+}
+
 @media print {
   .no-print {
     display: none !important;
   }
 
+  html,
   body {
     background: #fff !important;
+    color: #0f172a !important;
+    font-size: 11pt;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 
   .app-background {
     background: #fff !important;
   }
 
-  .print-card {
+  .print-card,
+  .print-avoid-break {
     break-inside: avoid;
+    page-break-inside: avoid;
     box-shadow: none !important;
+  }
+
+  table {
+    border-collapse: collapse;
+  }
+
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 
   a[href]::after {

@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   BookOpenCheck,
+  ChevronLeft,
+  ChevronRight,
   Clock3,
   Crown,
   FileSearch,
@@ -22,6 +24,7 @@ import { request, errorMessage, updateAdminUserSubscription } from '@/lib/api';
 import { formatDateShort, formatDateTimeShort, initials, scoreLevel } from '@/lib/format';
 import { btn, inputClass, badge } from '@/lib/ui';
 
+const PAGE_SIZE = 20;
 const isDev = import.meta.env.DEV;
 const users = ref([]);
 const total = ref(0);
@@ -30,6 +33,7 @@ const loading = ref(true);
 const error = ref(null);
 const search = ref('');
 const sort = ref('nama');
+const page = ref(1);
 const demoMode = ref('normal');
 
 const detailOpen = ref(false);
@@ -75,7 +79,11 @@ async function loadUsers() {
   loading.value = true;
   error.value = null;
 
-  const query = { limit: 200, offset: 0 };
+  const query = {
+    limit: PAGE_SIZE,
+    offset: (page.value - 1) * PAGE_SIZE,
+    urut: sort.value,
+  };
   if (search.value.trim()) query.q = search.value.trim();
 
   try {
@@ -98,51 +106,42 @@ function refresh() {
   loadUsers();
 }
 
-const visibleUsers = computed(() => {
-  if (demoMode.value !== 'normal' || error.value) return [];
-
-  const keyword = search.value.trim().toLowerCase();
-  const list = users.value.filter((user) => {
-    if (!keyword) return true;
-    return `${user.nama} ${user.nim} ${user.email} ${user.peran}`.toLowerCase().includes(keyword);
-  });
-
-  return list.sort((a, b) => {
-    if (sort.value === 'nama-desc') return b.nama.localeCompare(a.nama, 'id');
-    if (sort.value === 'dokumen') return b.documentCount - a.documentCount || a.nama.localeCompare(b.nama, 'id');
-    if (sort.value === 'pemeriksaan') return b.checkCount - a.checkCount || a.nama.localeCompare(b.nama, 'id');
-    if (sort.value === 'terbaru') return (b.lastChecked || 0) - (a.lastChecked || 0);
-    return a.nama.localeCompare(b.nama, 'id');
-  });
+const hasFilter = computed(() => Boolean(search.value.trim()));
+const visibleUsers = computed(() => (demoMode.value !== 'normal' || error.value ? [] : users.value));
+const pageCount = computed(() => Math.max(Math.ceil(total.value / PAGE_SIZE), 1));
+const currentPage = computed(() => Math.min(Math.max(page.value, 1), pageCount.value));
+const pageNumbers = computed(() => {
+  const list = [];
+  for (let i = Math.max(1, currentPage.value - 2); i <= Math.min(pageCount.value, currentPage.value + 2); i += 1) {
+    list.push(i);
+  }
+  return list;
 });
+
+function goToPage(target) {
+  const next = Math.min(Math.max(target, 1), pageCount.value);
+  if (next === page.value) return;
+  page.value = next;
+  loadUsers();
+}
 
 const stats = computed(() => {
   if (error.value || demoMode.value === 'kosong') {
     return { users: '0', documents: '0', checks: '0', average: '—' };
   }
 
-  const loaded = users.value;
-  const documents = loaded.reduce((acc, user) => acc + user.documentCount, 0);
-  const checks = loaded.reduce((acc, user) => acc + user.checkCount, 0);
-
-  let weighted = 0;
-  let weight = 0;
-  loaded.forEach((user) => {
-    if (user.averageScore !== null && user.checkCount > 0) {
-      weighted += user.averageScore * user.checkCount;
-      weight += user.checkCount;
-    }
-  });
-
   const totalUsers = summary.value
     ? (Number(summary.value.mahasiswa) || 0) + (Number(summary.value.administrator) || 0)
     : total.value;
+  const totalDocuments = summary.value?.total_dokumen ?? users.value.reduce((acc, u) => acc + u.documentCount, 0);
+  const totalChecks = summary.value?.total_pemeriksaan ?? users.value.reduce((acc, u) => acc + u.checkCount, 0);
+  const avg = summary.value?.rata_rata_skor;
 
   return {
     users: String(totalUsers || 0),
-    documents: String(documents),
-    checks: String(checks),
-    average: weight ? `${Math.round(weighted / weight)}%` : '—',
+    documents: String(totalDocuments || 0),
+    checks: String(totalChecks || 0),
+    average: typeof avg === 'number' ? `${avg}%` : '—',
   };
 });
 
@@ -150,16 +149,19 @@ const infoText = computed(() => {
   if (loading.value) return 'Memuat data pengguna…';
   if (error.value) return 'Data pengguna tidak dapat ditampilkan.';
   if (demoMode.value === 'kosong') return 'Data pengguna belum tersedia.';
-  if (!visibleUsers.value.length && users.value.length) return 'Tidak ada pengguna yang cocok dengan pencarian.';
-  return `Menampilkan ${visibleUsers.value.length} dari ${total.value} pengguna.`;
+  if (!total.value && hasFilter.value) return 'Tidak ada pengguna yang cocok dengan pencarian.';
+  if (!total.value) return '0 pengguna.';
+  const start = (currentPage.value - 1) * PAGE_SIZE + 1;
+  const end = start + visibleUsers.value.length - 1;
+  return `Menampilkan ${start}–${end} dari ${total.value} pengguna.`;
 });
 
 const showEmpty = computed(
-  () => !loading.value && !error.value && (demoMode.value === 'kosong' || users.value.length === 0),
+  () => !loading.value && !error.value && (demoMode.value === 'kosong' || (total.value === 0 && !hasFilter.value)),
 );
 
 const showSearchEmpty = computed(
-  () => !loading.value && !error.value && users.value.length > 0 && visibleUsers.value.length === 0,
+  () => !loading.value && !error.value && total.value === 0 && hasFilter.value,
 );
 
 function openDetail(user) {
@@ -299,8 +301,14 @@ function averageLevel(user) {
 }
 
 watch(search, () => {
+  page.value = 1;
   if (searchTimer) window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(loadUsers, 350);
+});
+
+watch(sort, () => {
+  page.value = 1;
+  loadUsers();
 });
 
 onMounted(loadUsers);
@@ -448,9 +456,43 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
 
-        <p v-if="total > users.length" class="border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
-          Menampilkan {{ users.length }} dari {{ total }} pengguna. Gunakan pencarian untuk mempersempit data.
-        </p>
+        <div v-if="pageCount > 1" class="flex flex-col gap-3 border-t border-slate-100 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 no-print">
+          <p class="text-xs text-slate-500">{{ infoText }}</p>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="grid h-8 w-8 place-items-center rounded-lg text-slate-500 ring-1 ring-inset ring-slate-200 transition hover:bg-slate-100 disabled:opacity-40"
+              :disabled="currentPage === 1"
+              aria-label="Halaman sebelumnya"
+              @click="goToPage(currentPage - 1)"
+            >
+              <ChevronLeft class="h-4 w-4" />
+            </button>
+            <button
+              v-for="number in pageNumbers"
+              :key="number"
+              type="button"
+              class="grid h-8 min-w-8 place-items-center rounded-lg px-2 text-xs font-semibold transition"
+              :class="
+                number === currentPage
+                  ? 'bg-brand-600 text-white'
+                  : 'text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100'
+              "
+              @click="goToPage(number)"
+            >
+              {{ number }}
+            </button>
+            <button
+              type="button"
+              class="grid h-8 w-8 place-items-center rounded-lg text-slate-500 ring-1 ring-inset ring-slate-200 transition hover:bg-slate-100 disabled:opacity-40"
+              :disabled="currentPage === pageCount"
+              aria-label="Halaman berikutnya"
+              @click="goToPage(currentPage + 1)"
+            >
+              <ChevronRight class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
       </div>
     </section>
 

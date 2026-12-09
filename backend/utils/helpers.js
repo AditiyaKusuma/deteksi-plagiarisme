@@ -51,6 +51,12 @@ function buatIdTransaksi(tanggal = new Date()) {
   return `INV-${ymd}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
+/** Membuat ID job analisis asinkron: JOB-YYYYMMDD-XXXXXXXX. */
+function buatIdJob(tanggal = new Date()) {
+  const ymd = tanggal.toISOString().slice(0, 10).replace(/-/g, '');
+  return `JOB-${ymd}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
 /** Mengambil kunci periode bulan saat ini (YYYY-MM). */
 function periodeBulanSekarang(tanggal = new Date()) {
   return tanggal.toISOString().slice(0, 7);
@@ -58,8 +64,8 @@ function periodeBulanSekarang(tanggal = new Date()) {
 
 /** Menghapus berkas unggahan secara aman. */
 function hapusBerkas(file) {
-  if (!file || !file.path) return;
-  fs.promises.unlink(file.path).catch(() => { /* berkas sudah tidak ada -> diabaikan */ });
+  if (!file || !file.path) return Promise.resolve();
+  return fs.promises.unlink(file.path).catch(() => { /* berkas sudah tidak ada -> diabaikan */ });
 }
 
 /** Mengubah nilai apa pun menjadi angka; NaN bila tidak dapat dikonversi. */
@@ -98,6 +104,7 @@ module.exports = {
   buatIdHasil,
   buatIdPengguna,
   buatIdTransaksi,
+  buatIdJob,
   periodeBulanSekarang,
   hapusBerkas,
   keAngka,

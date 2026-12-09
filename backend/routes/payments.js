@@ -69,6 +69,7 @@ function createPaymentsRouter({
 
   /* --------------------- GET /api/payments/history ------------------------- */
   router.get('/payments/history', wajibLogin, (req, res) => {
+    paymentService.expireOverdueTransactions({ userId: req.pengguna.id });
     const data = db.listTransactionsByUser(req.pengguna.id);
     res.json({
       status: 'success',
@@ -98,6 +99,7 @@ function createPaymentsRouter({
   /* ----------------------- GET /api/payments/:id --------------------------- */
   router.get('/payments/:id', wajibLogin, (req, res, next) => {
     const id = String(req.params.id || '').trim();
+    paymentService.expireOverdueTransactions({ txId: id });
     const tx = db.findTransactionById(id);
     if (!tx) {
       return next(new AppError(404, `Transaksi "${id}" tidak ditemukan.`));

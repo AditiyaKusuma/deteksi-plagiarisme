@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   BookOpen,
@@ -26,15 +26,41 @@ import { badge, btn, inputClass } from '@/lib/ui';
 
 const router = useRouter();
 
-const form = ref({ judul: '', jenis: 'proposal' });
+const form = ref({
+  judul: '',
+  jenis: 'proposal',
+  abaikanDaftarPustaka: true,
+  abaikanKutipan: true,
+});
 const file = ref(null);
 const errors = ref({ judul: '', file: '' });
 const submitted = ref(false);
 const dragging = ref(false);
 const uploading = ref(false);
+const jobProgress = ref(0);
+const jobStage = ref(''); // 'uploading' | 'queued' | 'extracting' | 'analyzing' | 'corpus' | 'completed'
+const jobMessage = ref('');
 const maxMb = ref(50);
+let pollTimer = null;
+let unmounted = false;
+
+const activeStep = computed(() => {
+  if (!uploading.value) return 1;
+  if (jobStage.value === 'completed') return 4;
+  if (jobStage.value === 'corpus') return 3;
+  if (['queued', 'extracting', 'analyzing'].includes(jobStage.value)) return 2;
+  return 1;
+});
+
+function stopPolling() {
+  if (pollTimer) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
 const maxBytes = computed(() => maxMb.value * 1024 * 1024);
 const subscription = ref(null);
+const simpanRiwayatAktif = ref(true);
 const alert = ref(null);
 
 const fileInput = ref(null);
@@ -101,7 +127,12 @@ function saatDrop(event) {
 
 function resetForm() {
   if (uploading.value) return;
-  form.value = { judul: '', jenis: 'proposal' };
+  form.value = {
+    judul: '',
+    jenis: 'proposal',
+    abaikanDaftarPustaka: true,
+    abaikanKutipan: true,
+  };
   hapusFile();
   errors.value = { judul: '', file: '' };
   submitted.value = false;
@@ -161,6 +192,67 @@ function pesanGagal(err) {
   };
 }
 
+function navigasiKeHasil(result) {
+  const id = result?.id ? String(result.id) : '';
+  if (!id) throw new Error('Server tidak mengembalikan ID hasil analisis.');
+
+  try {
+    window.sessionStorage.setItem('hasilAnalisis', JSON.stringify(result));
+  } catch {
+    /* penyimpanan cadangan opsional */
+  }
+
+  router.push({
+    path: `/hasil/${encodeURIComponent(id)}`,
+    state: { hasilAnalisis: result },
+  });
+}
+
+async function pantauJob(jobId) {
+  const mulai = Date.now();
+  const maxWaitMs = Math.max(TIMEOUT_UPLOAD * 3, 300000);
+
+  return new Promise((resolve, reject) => {
+    const cek = async () => {
+      if (unmounted) return;
+      if (Date.now() - mulai > maxWaitMs) {
+        reject(Object.assign(new Error('Analisis melebihi batas waktu tunggu.'), { timeout: true }));
+        return;
+      }
+
+      try {
+        const res = await request(`/api/jobs/${encodeURIComponent(jobId)}`, { timeout: 20000 });
+        const job = res?.job;
+        if (!job) throw new Error('Status job analisis tidak ditemukan.');
+
+        jobStage.value = job.status || job.tahap || 'analyzing';
+        jobProgress.value = Math.min(Math.max(Number(job.progress) || 0, 10), 100);
+        if (job.pesan_status) jobMessage.value = job.pesan_status;
+
+        if (job.status === 'completed') {
+          jobStage.value = 'completed';
+          jobProgress.value = 100;
+          resolve(job.result || { id: job.result_id });
+          return;
+        }
+        if (job.status === 'failed') {
+          const err = new Error(job.error?.message || job.pesan_status || 'Analisis dokumen gagal diproses.');
+          err.status = job.error?.status || 500;
+          err.detail = job.error?.detail || null;
+          reject(err);
+          return;
+        }
+
+        pollTimer = window.setTimeout(cek, 700);
+      } catch (err) {
+        reject(err);
+      }
+    };
+
+    pollTimer = window.setTimeout(cek, 350);
+  });
+}
+
 async function kirim() {
   if (uploading.value) return;
   alert.value = null;
@@ -174,50 +266,70 @@ async function kirim() {
   const data = new FormData();
   data.append('judul', form.value.judul.trim());
   data.append('jenis_dokumen', form.value.jenis);
+  data.append('abaikan_daftar_pustaka', form.value.abaikanDaftarPustaka ? 'true' : 'false');
+  data.append('abaikan_kutipan', form.value.abaikanKutipan ? 'true' : 'false');
   data.append('file', file.value, file.value.name);
 
   uploading.value = true;
+  jobStage.value = 'uploading';
+  jobProgress.value = 10;
+  jobMessage.value = 'Mengunggah berkas & mengekstrak teks dokumen…';
 
   try {
-    const result = await request('/api/upload', {
+    const accepted = await request('/api/upload/async', {
       method: 'POST',
       body: data,
       timeout: TIMEOUT_UPLOAD,
     });
 
-    const id = result?.id ? String(result.id) : '';
-    if (!id) throw new Error('Server tidak mengembalikan ID hasil analisis.');
-
-    try {
-      window.sessionStorage.setItem('hasilAnalisis', JSON.stringify(result));
-    } catch {
-      /* penyimpanan cadangan opsional */
+    if (accepted?.job_id) {
+      jobStage.value = accepted.job_status || 'queued';
+      jobProgress.value = Number(accepted.progress) || 20;
+      jobMessage.value = accepted.message || 'Memulai analisis dokumen…';
+      const result = await pantauJob(accepted.job_id);
+      if (!unmounted) navigasiKeHasil(result);
+    } else if (accepted?.id) {
+      navigasiKeHasil(accepted);
+    } else {
+      throw new Error('Server tidak mengembalikan ID job atau hasil analisis.');
     }
-
-    router.push(`/hasil/${encodeURIComponent(id)}`);
   } catch (err) {
+    stopPolling();
     alert.value = pesanGagal(err);
     uploading.value = false;
+    jobStage.value = '';
+    jobProgress.value = 0;
+    jobMessage.value = '';
   }
 }
 
+onBeforeUnmount(() => {
+  unmounted = true;
+  stopPolling();
+});
+
 onMounted(async () => {
-  try {
-    const subRes = await fetchSubscription();
+  const [subResult, healthResult] = await Promise.allSettled([
+    fetchSubscription(),
+    health(),
+  ]);
+
+  if (healthResult.status === 'fulfilled' && healthResult.value?.ai_config) {
+    simpanRiwayatAktif.value = healthResult.value.ai_config.simpan_riwayat !== false;
+  }
+
+  if (subResult.status === 'fulfilled') {
+    const subRes = subResult.value;
     if (subRes?.subscription) {
       subscription.value = subRes.subscription;
       const mb = Number(subRes.subscription.maks_ukuran_mb);
       if (mb >= 1) maxMb.value = mb;
     }
     if (subRes?.user) syncSessionUser(subRes.user);
-  } catch {
-    try {
-      const info = await health();
-      const mb = Number(info?.pembayaran?.free_maks_mb || info?.ai_config?.maks_ukuran_mb);
-      if (mb >= 1) maxMb.value = mb;
-    } catch {
-      /* batas bawaan 50 MB tetap dipakai */
-    }
+  } else if (healthResult.status === 'fulfilled') {
+    const info = healthResult.value;
+    const mb = Number(info?.pembayaran?.free_maks_mb || info?.ai_config?.maks_ukuran_mb);
+    if (mb >= 1) maxMb.value = mb;
   }
 });
 </script>
@@ -238,18 +350,62 @@ onMounted(async () => {
     </PageHeader>
 
     <!-- Langkah -->
-    <ol class="mb-6 grid gap-2 sm:grid-cols-3">
-      <li class="flex items-center gap-2 rounded-xl bg-brand-50 px-3 py-2 text-xs font-semibold text-brand-700 ring-1 ring-inset ring-brand-100">
-        <span class="grid h-5 w-5 place-items-center rounded-full bg-brand-600 text-[10px] text-white">1</span>
+    <ol class="mb-6 grid gap-2 sm:grid-cols-4">
+      <li
+        class="flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold ring-1 ring-inset transition"
+        :class="
+          activeStep >= 1
+            ? 'bg-brand-50 text-brand-700 ring-brand-100'
+            : 'bg-white text-slate-500 ring-slate-200'
+        "
+      >
+        <span
+          class="grid h-5 w-5 shrink-0 place-items-center rounded-full text-[10px]"
+          :class="activeStep > 1 ? 'bg-emerald-600 text-white' : 'bg-brand-600 text-white'"
+        >1</span>
         Unggah dokumen
       </li>
-      <li class="flex items-center gap-2 rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-500 ring-1 ring-inset ring-slate-200">
-        <span class="grid h-5 w-5 place-items-center rounded-full bg-slate-200 text-[10px] text-slate-600">2</span>
+      <li
+        class="flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold ring-1 ring-inset transition"
+        :class="
+          activeStep >= 2
+            ? 'bg-brand-50 text-brand-700 ring-brand-100'
+            : 'bg-white text-slate-500 ring-slate-200'
+        "
+      >
+        <span
+          class="grid h-5 w-5 shrink-0 place-items-center rounded-full text-[10px]"
+          :class="activeStep > 2 ? 'bg-emerald-600 text-white' : activeStep === 2 ? 'bg-brand-600 text-white' : 'bg-slate-200 text-slate-600'"
+        >2</span>
         Ekstraksi &amp; analisis AI
       </li>
-      <li class="flex items-center gap-2 rounded-xl bg-white px-3 py-2 text-xs font-semibold text-slate-500 ring-1 ring-inset ring-slate-200">
-        <span class="grid h-5 w-5 place-items-center rounded-full bg-slate-200 text-[10px] text-slate-600">3</span>
-        Lihat hasil &amp; detail
+      <li
+        class="flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold ring-1 ring-inset transition"
+        :class="
+          activeStep >= 3
+            ? 'bg-brand-50 text-brand-700 ring-brand-100'
+            : 'bg-white text-slate-500 ring-slate-200'
+        "
+      >
+        <span
+          class="grid h-5 w-5 shrink-0 place-items-center rounded-full text-[10px]"
+          :class="activeStep > 3 ? 'bg-emerald-600 text-white' : activeStep === 3 ? 'bg-brand-600 text-white' : 'bg-slate-200 text-slate-600'"
+        >3</span>
+        Perbandingan korpus
+      </li>
+      <li
+        class="flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold ring-1 ring-inset transition"
+        :class="
+          activeStep >= 4
+            ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+            : 'bg-white text-slate-500 ring-slate-200'
+        "
+      >
+        <span
+          class="grid h-5 w-5 shrink-0 place-items-center rounded-full text-[10px]"
+          :class="activeStep >= 4 ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'"
+        >4</span>
+        Selesai &amp; hasil
       </li>
     </ol>
 
@@ -290,6 +446,19 @@ onMounted(async () => {
         <Crown class="h-3.5 w-3.5" />
         Upgrade Premium (Unlimited · 100 MB)
       </RouterLink>
+    </div>
+
+    <!-- Info bila mode simpanRiwayat dinonaktifkan Admin -->
+    <div
+      v-if="!simpanRiwayatAktif"
+      class="mb-6 flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs leading-relaxed text-amber-900"
+    >
+      <Info class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+      <p>
+        <strong>Mode tanpa penyimpanan riwayat aktif:</strong> Administrator menonaktifkan penyimpanan riwayat
+        pemeriksaan. Hasil analisis akan ditampilkan sementara setelah selesai, tidak disimpan permanen di server,
+        dan berkas unggahan otomatis dihapus setelah analisis selesai.
+      </p>
     </div>
 
     <div class="grid gap-6 lg:grid-cols-12">
@@ -464,6 +633,43 @@ onMounted(async () => {
             </div>
           </div>
 
+          <!-- Opsi pengecualian analisis -->
+          <div class="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
+            <p class="text-xs font-bold uppercase tracking-wide text-slate-500">
+              Opsi Pengecualian (Kurangi False Positive)
+            </p>
+            <div class="mt-3 grid gap-3 sm:grid-cols-2">
+              <label class="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-white p-3 transition hover:border-brand-300">
+                <input
+                  v-model="form.abaikanDaftarPustaka"
+                  type="checkbox"
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                  :disabled="uploading"
+                />
+                <span>
+                  <span class="block text-xs font-semibold text-slate-800">Abaikan Daftar Pustaka</span>
+                  <span class="mt-0.5 block text-[11px] leading-relaxed text-slate-500">
+                    Pangkas bagian Daftar Pustaka / Referensi saat menghitung kemiripan.
+                  </span>
+                </span>
+              </label>
+              <label class="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-white p-3 transition hover:border-brand-300">
+                <input
+                  v-model="form.abaikanKutipan"
+                  type="checkbox"
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                  :disabled="uploading"
+                />
+                <span>
+                  <span class="block text-xs font-semibold text-slate-800">Abaikan Kutipan Langsung</span>
+                  <span class="mt-0.5 block text-[11px] leading-relaxed text-slate-500">
+                    Kecualikan teks di dalam tanda petik (&ldquo;&hellip;&rdquo;) agar kutipan sah tidak ditandai.
+                  </span>
+                </span>
+              </label>
+            </div>
+          </div>
+
           <UiAlert
             v-if="alert"
             :variant="alert.variant"
@@ -489,6 +695,27 @@ onMounted(async () => {
             </RouterLink>
           </UiAlert>
 
+          <div
+            v-if="uploading"
+            class="rounded-2xl border border-brand-200 bg-brand-50/70 p-4"
+            role="status"
+            aria-live="polite"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs font-semibold text-brand-800">
+              <span class="flex items-center gap-2">
+                <Loader2 class="h-3.5 w-3.5 animate-spin text-brand-600" />
+                {{ jobMessage || 'Memproses dokumen…' }}
+              </span>
+              <span>{{ jobProgress }}%</span>
+            </div>
+            <div class="mt-2 h-2 overflow-hidden rounded-full bg-brand-100">
+              <div
+                class="h-full rounded-full bg-brand-600 transition-all duration-300"
+                :style="{ width: `${jobProgress}%` }"
+              ></div>
+            </div>
+          </div>
+
           <div class="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-5">
             <button type="submit" :class="btn('primary', 'md')" :disabled="uploading">
               <Loader2 v-if="uploading" class="h-4 w-4 animate-spin" />
@@ -499,7 +726,7 @@ onMounted(async () => {
               Reset
             </button>
             <p v-if="uploading" class="text-xs text-slate-500">
-              Proses ini dapat memakan waktu hingga beberapa menit.
+              Progres diperbarui otomatis dari server.
             </p>
           </div>
         </form>

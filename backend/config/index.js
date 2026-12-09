@@ -34,19 +34,65 @@ const MAKS_BAGIAN_ANALISIS  = 5;
 const PAKET_GRATIS  = 'Gratis';
 const PAKET_PREMIUM = 'Premium';
 
-const STRUKTUR_DOKUMEN = [
+const STRUKTUR_PROPOSAL = [
   'Cover / Halaman Judul',
   'Bab I Pendahuluan',
   'Bab II Tinjauan Pustaka',
   'Bab III Metodologi',
+  'Daftar Pustaka',
 ];
 
+const STRUKTUR_LAPORAN = [
+  'Cover / Halaman Judul',
+  'Abstrak',
+  'Bab I Pendahuluan',
+  'Bab II Tinjauan Pustaka',
+  'Bab III Metodologi',
+  'Bab IV Hasil dan Pembahasan',
+  'Bab V Kesimpulan dan Saran',
+  'Daftar Pustaka',
+];
+
+// Kompatibilitas mundur: default mengacu pada struktur Proposal Tugas Akhir.
+const STRUKTUR_DOKUMEN = STRUKTUR_PROPOSAL;
+
 const ALIAS_STRUKTUR = {
-  'Cover / Halaman Judul': ['cover / halaman judul', 'cover', 'halaman judul', 'judul'],
+  'Cover / Halaman Judul': ['cover / halaman judul', 'cover', 'halaman judul', 'judul', 'sampul'],
+  Abstrak: ['abstrak', 'abstract', 'intisari', 'ringkasan'],
   'Bab I Pendahuluan': ['bab i pendahuluan', 'bab 1 pendahuluan', 'pendahuluan', 'bab i'],
-  'Bab II Tinjauan Pustaka': ['bab ii tinjauan pustaka', 'bab 2 tinjauan pustaka', 'tinjauan pustaka', 'bab ii'],
-  'Bab III Metodologi': ['bab iii metodologi', 'bab 3 metodologi', 'metodologi', 'metode penelitian', 'bab iii'],
+  'Bab II Tinjauan Pustaka': [
+    'bab ii tinjauan pustaka', 'bab 2 tinjauan pustaka', 'tinjauan pustaka', 'landasan teori', 'bab ii',
+  ],
+  'Bab III Metodologi': [
+    'bab iii metodologi', 'bab 3 metodologi', 'metodologi', 'metode penelitian', 'metodologi penelitian', 'bab iii',
+  ],
+  'Bab IV Hasil dan Pembahasan': [
+    'bab iv hasil dan pembahasan', 'bab 4 hasil dan pembahasan',
+    'hasil dan pembahasan', 'hasil penelitian', 'pembahasan', 'implementasi dan pengujian', 'bab iv',
+  ],
+  'Bab V Kesimpulan dan Saran': [
+    'bab v kesimpulan dan saran', 'bab 5 kesimpulan dan saran',
+    'bab v penutup', 'bab 5 penutup', 'kesimpulan dan saran', 'kesimpulan', 'simpulan dan saran', 'penutup', 'bab v',
+  ],
+  'Daftar Pustaka': ['daftar pustaka', 'referensi', 'daftar referensi', 'pustaka', 'bibliography', 'references'],
 };
+
+/**
+ * Mengembalikan daftar struktur bab yang diharapkan sesuai jenis dokumen.
+ * - Laporan Tugas Akhir / Skripsi: 8 bagian (termasuk Abstrak, Bab IV, Bab V, Daftar Pustaka).
+ * - Proposal Tugas Akhir / lainnya: 5 bagian (Cover, Bab I-III, Daftar Pustaka).
+ */
+function strukturUntukJenis(jenisDokumen) {
+  const teks = String(jenisDokumen || '').toLowerCase();
+  if (
+    teks.includes('laporan')
+    || teks.includes('skripsi')
+    || (teks.includes('tugas akhir') && !teks.includes('proposal'))
+  ) {
+    return [...STRUKTUR_LAPORAN];
+  }
+  return [...STRUKTUR_PROPOSAL];
+}
 
 /**
  * Membaca konfigurasi runtime dari environment (dengan override opsional untuk uji).
@@ -102,7 +148,7 @@ function loadConfig(overrides = {}) {
     .trim().replace(/\/+$/, '');
   const LLM_MODEL_NAME  = String(env.LLM_MODEL_NAME || env.LLM_MODEL || 'gpt-4o-mini').trim();
   const LLM_PROVIDER    = String(env.LLM_PROVIDER || 'auto').trim().toLowerCase();
-  const LLM_TIMEOUT_MS  = Math.min(Math.max(Number(env.LLM_TIMEOUT_MS) || 30000, 1000), 30000);
+  const LLM_TIMEOUT_MS  = Math.min(Math.max(Number(env.LLM_TIMEOUT_MS) || 60000, 1000), 120000);
   const LLM_MAX_KATA    = Math.min(Math.max(Number(env.LLM_MAX_KATA) || 8000, 200), 8000);
   const LLM_TEMPERATURE = Number.isFinite(Number(env.LLM_TEMPERATURE))
     ? Number(env.LLM_TEMPERATURE) : 0.2;
@@ -114,6 +160,23 @@ function loadConfig(overrides = {}) {
   const AUTH_SECRET = AUTH_SECRET_RAW || crypto.randomBytes(32).toString('hex');
   const AUTH_SECRET_DARI_ENV = AUTH_SECRET_RAW.length > 0;
   const AUTH_TTL_MS = Math.min(Math.max(Number(env.AUTH_TTL_JAM) || 12, 1), 168) * 3600 * 1000;
+  const APP_PUBLIC_URL = String(env.APP_PUBLIC_URL || `http://localhost:${PORT}`).trim().replace(/\/+$/, '');
+
+  // Verifikasi email, reset password, mailer opsional, dan hardening akun seed
+  const EMAIL_VERIFICATION_REQUIRED =
+    String(env.EMAIL_VERIFICATION_REQUIRED || 'false').trim().toLowerCase() === 'true';
+  const PASSWORD_RESET_TTL_MIN = Math.min(Math.max(Number(env.PASSWORD_RESET_TTL_MIN) || 30, 5), 120);
+  const EMAIL_VERIFY_TTL_HOURS = Math.min(Math.max(Number(env.EMAIL_VERIFY_TTL_HOURS) || 24, 1), 168);
+  const MAIL_WEBHOOK_URL    = String(env.MAIL_WEBHOOK_URL || '').trim();
+  const MAIL_WEBHOOK_SECRET = String(env.MAIL_WEBHOOK_SECRET || '').trim();
+  const MAIL_FROM           = String(env.MAIL_FROM || 'no-reply@deteksi-plagiarisme.local').trim();
+  const RESEND_API_KEY      = String(env.RESEND_API_KEY || '').trim();
+
+  const SEED_ADMIN_EMAIL = String(env.SEED_ADMIN_EMAIL || 'admin@example.com').trim().toLowerCase();
+  const SEED_ADMIN_PASSWORD = String(env.SEED_ADMIN_PASSWORD || 'admin123');
+  const SEED_DEMO_USERS = env.SEED_DEMO_USERS !== undefined && String(env.SEED_DEMO_USERS).trim() !== ''
+    ? String(env.SEED_DEMO_USERS).trim().toLowerCase() !== 'false'
+    : true;
 
   // Rate limiting (dapat disesuaikan via env)
   const RATE_LIMIT_DISABLED   = String(env.RATE_LIMIT_DISABLED || 'false').trim().toLowerCase() === 'true';
@@ -146,6 +209,18 @@ function loadConfig(overrides = {}) {
   const PAYMENT_EWALLET_INFO   = String(env.PAYMENT_EWALLET_INFO || 'QRIS / DANA / GoPay: 0812-3456-7890').trim();
   const PAYMENT_EXPIRY_HOURS   = Math.min(Math.max(Number(env.PAYMENT_EXPIRY_HOURS) || 24, 1), 168);
 
+  // ---- Cek Referensi Akademik Terbuka (Crossref / OpenAlex) ----
+  const EXTERNAL_REF_CHECK_ENABLED = env.EXTERNAL_REF_CHECK_ENABLED !== undefined
+    && String(env.EXTERNAL_REF_CHECK_ENABLED).trim() !== ''
+    ? String(env.EXTERNAL_REF_CHECK_ENABLED).trim().toLowerCase() === 'true'
+    : env.NODE_ENV !== 'test';
+  const EXTERNAL_REF_PROVIDER = String(env.EXTERNAL_REF_PROVIDER || 'crossref').trim().toLowerCase();
+  const EXTERNAL_REF_TIMEOUT_MS = Math.min(Math.max(Number(env.EXTERNAL_REF_TIMEOUT_MS) || 4500, 500), 15000);
+  const EXTERNAL_REF_CROSSREF_URL = String(env.EXTERNAL_REF_CROSSREF_URL || 'https://api.crossref.org/works')
+    .trim().replace(/\/+$/, '');
+  const EXTERNAL_REF_OPENALEX_URL = String(env.EXTERNAL_REF_OPENALEX_URL || 'https://api.openalex.org/works')
+    .trim().replace(/\/+$/, '');
+
   function providerAktif() {
     if (LLM_PROVIDER === 'openai' || LLM_PROVIDER === 'gemini') return LLM_PROVIDER;
     const dasar = LLM_BASE_URL.toLowerCase();
@@ -156,6 +231,7 @@ function loadConfig(overrides = {}) {
 
   return {
     ROOT_DIR,
+    IS_VERCEL,
     DIST_DIR,
     DATA_DIR,
     UPLOAD_DIR,
@@ -180,6 +256,17 @@ function loadConfig(overrides = {}) {
     AUTH_SECRET,
     AUTH_SECRET_DARI_ENV,
     AUTH_TTL_MS,
+    APP_PUBLIC_URL,
+    EMAIL_VERIFICATION_REQUIRED,
+    PASSWORD_RESET_TTL_MIN,
+    EMAIL_VERIFY_TTL_HOURS,
+    MAIL_WEBHOOK_URL,
+    MAIL_WEBHOOK_SECRET,
+    MAIL_FROM,
+    RESEND_API_KEY,
+    SEED_ADMIN_EMAIL,
+    SEED_ADMIN_PASSWORD,
+    SEED_DEMO_USERS,
     RATE_LIMIT_DISABLED,
     RATE_LIMIT_WINDOW_MS,
     RATE_LIMIT_AUTH_MAX,
@@ -196,8 +283,11 @@ function loadConfig(overrides = {}) {
     MAKS_BAGIAN_ANALISIS,
     ALLOWED_EXT,
     PENYEDIA_AI,
+    STRUKTUR_PROPOSAL,
+    STRUKTUR_LAPORAN,
     STRUKTUR_DOKUMEN,
     ALIAS_STRUKTUR,
+    strukturUntukJenis,
     PERAN_MAHASISWA,
     PERAN_ADMIN,
     STATUS_AKTIF,
@@ -218,6 +308,11 @@ function loadConfig(overrides = {}) {
     PAYMENT_BANK_HOLDER,
     PAYMENT_EWALLET_INFO,
     PAYMENT_EXPIRY_HOURS,
+    EXTERNAL_REF_CHECK_ENABLED,
+    EXTERNAL_REF_PROVIDER,
+    EXTERNAL_REF_TIMEOUT_MS,
+    EXTERNAL_REF_CROSSREF_URL,
+    EXTERNAL_REF_OPENALEX_URL,
     RE_EMAIL,
     providerAktif,
   };
@@ -242,7 +337,10 @@ module.exports = {
   MIN_KATA_TEREKSTRAKSI,
   TARGET_KATA_BAGIAN,
   MAKS_BAGIAN_ANALISIS,
+  STRUKTUR_PROPOSAL,
+  STRUKTUR_LAPORAN,
   STRUKTUR_DOKUMEN,
   ALIAS_STRUKTUR,
+  strukturUntukJenis,
   loadConfig,
 };

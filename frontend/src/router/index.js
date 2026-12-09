@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router';
-import { isAdmin, isAuthenticated, refreshAuth } from '@/stores/auth';
+import { auth, ensureAuth, isAdmin, isAuthenticated, refreshAuth } from '@/stores/auth';
 
 import UserLayout from '@/layouts/UserLayout.vue';
 import AdminLayout from '@/layouts/AdminLayout.vue';
@@ -60,6 +60,18 @@ const routes = [
     meta: { title: 'Masuk Admin', guestOnly: 'Administrator' },
   },
   {
+    path: '/reset-password',
+    name: 'reset-password',
+    component: () => import('@/views/ResetPasswordView.vue'),
+    meta: { title: 'Reset Password' },
+  },
+  {
+    path: '/verifikasi-email',
+    name: 'verify-email',
+    component: () => import('@/views/VerifyEmailView.vue'),
+    meta: { title: 'Verifikasi Email' },
+  },
+  {
     path: '/admin',
     component: AdminLayout,
     meta: { requiresAuth: true, role: 'Administrator' },
@@ -90,10 +102,22 @@ const routes = [
         meta: { title: 'Pembayaran Premium' },
       },
       {
+        path: 'paket',
+        name: 'admin-plans',
+        component: () => import('@/views/admin/AdminPlansView.vue'),
+        meta: { title: 'Paket & Rekening' },
+      },
+      {
         path: 'ai',
         name: 'admin-ai',
         component: () => import('@/views/admin/AiConfigView.vue'),
         meta: { title: 'Pengaturan AI' },
+      },
+      {
+        path: 'audit-log',
+        name: 'admin-audit-logs',
+        component: () => import('@/views/admin/AdminAuditLogsView.vue'),
+        meta: { title: 'Audit Log Admin' },
       },
     ],
   },
@@ -137,8 +161,12 @@ const router = createRouter({
   },
 });
 
-router.beforeEach((to) => {
-  refreshAuth();
+router.beforeEach(async (to) => {
+  if (!auth.initialized) {
+    await ensureAuth();
+  } else {
+    refreshAuth();
+  }
 
   if (to.meta.requiresAuth) {
     if (!isAuthenticated.value) {

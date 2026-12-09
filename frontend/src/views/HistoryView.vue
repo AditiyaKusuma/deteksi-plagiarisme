@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CloudUpload,
   FileSearch,
+  FileSpreadsheet,
   Gauge,
   History,
   Loader2,
@@ -22,15 +23,17 @@ import FileTypeIcon from '@/components/FileTypeIcon.vue';
 import EmptyState from '@/components/EmptyState.vue';
 import LoadingState from '@/components/LoadingState.vue';
 import ModalDialog from '@/components/ModalDialog.vue';
-import UiAlert from '@/components/UiAlert.vue';
 import { request, errorMessage } from '@/lib/api';
 import { formatBytes, formatDateTimeShort, scoreLevel } from '@/lib/format';
+import { buildCsv, downloadBlobFile } from '@/lib/highlight';
 import { btn, inputClass, badge } from '@/lib/ui';
 
 const router = useRouter();
 const PAGE_SIZE = 10;
 
 const rows = ref([]);
+const total = ref(0);
+const summary = ref({ total: 0, rata_rata_skor: null, tinggi: 0 });
 const loading = ref(true);
 const error = ref(null);
 const search = ref('');
@@ -38,7 +41,9 @@ const filterJenis = ref('');
 const sort = ref('baru');
 const page = ref(1);
 const deleting = ref(false);
+const exportingCsv = ref(false);
 const confirmOpen = ref(false);
+let searchTimer = null;
 
 function normalize(row) {
   const meta = row?.document_metadata || {};
@@ -67,74 +72,62 @@ async function loadHistory() {
   loading.value = true;
   error.value = null;
 
+  const query = {
+    limit: PAGE_SIZE,
+    offset: (page.value - 1) * PAGE_SIZE,
+    sort: sort.value,
+  };
+  if (search.value.trim()) query.q = search.value.trim();
+  if (filterJenis.value) query.jenis_dokumen = filterJenis.value;
+
   try {
-    const result = await request('/api/history', { query: { limit: 200 } });
+    const result = await request('/api/history', { query });
     rows.value = (result?.data || [])
       .map(normalize)
       .filter((row) => row.id && typeof row.score === 'number');
-    page.value = 1;
+    total.value = typeof result?.total === 'number' ? result.total : rows.value.length;
+    if (result?.ringkasan) {
+      summary.value = {
+        total: Number(result.ringkasan.total) || 0,
+        rata_rata_skor: typeof result.ringkasan.rata_rata_skor === 'number'
+          ? result.ringkasan.rata_rata_skor
+          : null,
+        tinggi: Number(result.ringkasan.tinggi) || 0,
+      };
+    } else {
+      summary.value = { total: total.value, rata_rata_skor: null, tinggi: 0 };
+    }
   } catch (err) {
     rows.value = [];
+    total.value = 0;
     error.value = err;
   } finally {
     loading.value = false;
   }
 }
 
-const stats = computed(() => {
-  const total = rows.value.length;
-  const sum = rows.value.reduce((acc, row) => acc + row.score, 0);
-  const high = rows.value.filter((row) => {
-    const label = String(row.classification || '').toLowerCase();
-    if (label) return label === 'tinggi';
-    return row.score >= 50;
-  }).length;
-  return {
-    total,
-    average: total ? Math.round(sum / total) : 0,
-    high,
-  };
-});
+const stats = computed(() => ({
+  total: summary.value.total,
+  average: summary.value.rata_rata_skor ?? 0,
+  high: summary.value.tinggi,
+}));
 
-const filtered = computed(() => {
-  const keyword = search.value.trim().toLowerCase();
-  const jenis = filterJenis.value;
-
-  const list = rows.value.filter((row) => {
-    const text = `${row.document.title} ${row.document.nim} ${row.document.file}`.toLowerCase();
-    const matchKeyword = !keyword || text.includes(keyword);
-    const matchJenis = !jenis || row.document.jenis === jenis;
-    return matchKeyword && matchJenis;
-  });
-
-  return list.sort((a, b) => {
-    if (sort.value === 'skor-desc') return b.score - a.score;
-    if (sort.value === 'skor-asc') return a.score - b.score;
-
-    const ta = new Date(a.createdAt || 0).getTime() || 0;
-    const tb = new Date(b.createdAt || 0).getTime() || 0;
-    return sort.value === 'lama' ? ta - tb : tb - ta;
-  });
-});
-
-const pageCount = computed(() => Math.max(Math.ceil(filtered.value.length / PAGE_SIZE), 1));
+const hasFilter = computed(() => Boolean(search.value.trim() || filterJenis.value));
+const pageCount = computed(() => Math.max(Math.ceil(total.value / PAGE_SIZE), 1));
 const currentPage = computed(() => Math.min(Math.max(page.value, 1), pageCount.value));
-const pageRows = computed(() => {
-  const start = (currentPage.value - 1) * PAGE_SIZE;
-  return filtered.value.slice(start, start + PAGE_SIZE);
-});
+const pageRows = computed(() => rows.value);
 const pageInfo = computed(() => {
-  if (!filtered.value.length) return 'Tidak ada riwayat';
+  if (!total.value) return 'Tidak ada riwayat';
   const start = (currentPage.value - 1) * PAGE_SIZE + 1;
   const end = start + pageRows.value.length - 1;
-  return `Menampilkan ${start}–${end} dari ${filtered.value.length} riwayat`;
+  return `Menampilkan ${start}–${end} dari ${total.value} riwayat`;
 });
 const pageNumbers = computed(() => {
   const pages = [];
-  const total = pageCount.value;
+  const totalPages = pageCount.value;
   const current = currentPage.value;
 
-  for (let i = Math.max(1, current - 2); i <= Math.min(total, current + 2); i += 1) {
+  for (let i = Math.max(1, current - 2); i <= Math.min(totalPages, current + 2); i += 1) {
     pages.push(i);
   }
   return pages;
@@ -142,13 +135,13 @@ const pageNumbers = computed(() => {
 
 const emptyTitle = computed(() => {
   if (error.value) return 'Riwayat tidak dapat dimuat';
-  if (!rows.value.length) return 'Riwayat pemeriksaan belum tersedia';
+  if (!summary.value.total && !hasFilter.value) return 'Riwayat pemeriksaan belum tersedia';
   return 'Tidak ada riwayat yang cocok';
 });
 
 const emptyDescription = computed(() => {
   if (error.value) return errorMessage(error.value);
-  if (!rows.value.length) {
+  if (!summary.value.total && !hasFilter.value) {
     return 'Unggah proposal atau laporan Tugas Akhir untuk memulai pemeriksaan pertama.';
   }
   return 'Coba ubah kata kunci pencarian atau filter jenis dokumen.';
@@ -162,31 +155,98 @@ function openResult(row) {
   router.push(`/hasil/${encodeURIComponent(row.id)}`);
 }
 
+async function eksporRiwayatCsv() {
+  if (exportingCsv.value || !total.value) return;
+  exportingCsv.value = true;
+  try {
+    let items = rows.value;
+    if (total.value > PAGE_SIZE) {
+      const query = {
+        limit: Math.min(total.value, 200),
+        offset: 0,
+        sort: sort.value,
+      };
+      if (search.value.trim()) query.q = search.value.trim();
+      if (filterJenis.value) query.jenis_dokumen = filterJenis.value;
+      const result = await request('/api/history', { query });
+      items = (result?.data || []).map(normalize).filter((r) => r.id);
+    }
+
+    const headers = [
+      'ID Hasil',
+      'Judul Dokumen',
+      'NIM',
+      'Jenis Dokumen',
+      'Nama Berkas',
+      'Ukuran',
+      'Waktu Pemeriksaan',
+      'Skor Kemiripan (%)',
+      'Klasifikasi',
+    ];
+    const csvRows = items.map((row) => [
+      row.id,
+      row.document.title,
+      row.document.nim,
+      row.document.jenis,
+      row.document.file,
+      row.document.size || '-',
+      row.document.checkedAt,
+      Math.round(row.score),
+      row.classification || levelOf(row).label,
+    ]);
+
+    const csv = buildCsv(headers, csvRows);
+    downloadBlobFile(csv, 'riwayat-pemeriksaan.csv', 'text/csv;charset=utf-8');
+  } finally {
+    exportingCsv.value = false;
+  }
+}
+
 async function hapusSemua() {
   if (deleting.value) return;
   deleting.value = true;
 
-  await Promise.allSettled(
-    rows.value
-      .map((row) => row.id)
-      .filter(Boolean)
-      .map((id) => request(`/api/results/${encodeURIComponent(id)}`, { method: 'DELETE' })),
-  );
-
-  deleting.value = false;
-  confirmOpen.value = false;
-  await loadHistory();
+  try {
+    // Hapus seluruh riwayat akun secara bertahap per batch
+    for (let putaran = 0; putaran < 20; putaran += 1) {
+      const batch = await request('/api/history', { query: { limit: 100, offset: 0 } });
+      const ids = (batch?.data || []).map((r) => r.id).filter(Boolean);
+      if (!ids.length) break;
+      await Promise.allSettled(
+        ids.map((id) => request(`/api/results/${encodeURIComponent(id)}`, { method: 'DELETE' })),
+      );
+      if ((batch?.total || 0) <= ids.length) break;
+    }
+  } finally {
+    deleting.value = false;
+    confirmOpen.value = false;
+    page.value = 1;
+    await loadHistory();
+  }
 }
 
 function goToPage(target) {
-  page.value = Math.min(Math.max(target, 1), pageCount.value);
+  const next = Math.min(Math.max(target, 1), pageCount.value);
+  if (next === page.value) return;
+  page.value = next;
+  loadHistory();
 }
 
-watch([search, filterJenis, sort], () => {
+watch(search, () => {
   page.value = 1;
+  if (searchTimer) window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(loadHistory, 300);
+});
+
+watch([filterJenis, sort], () => {
+  page.value = 1;
+  loadHistory();
 });
 
 onMounted(loadHistory);
+onBeforeUnmount(() => {
+  if (searchTimer) window.clearTimeout(searchTimer);
+});
 </script>
 
 <template>
@@ -243,20 +303,33 @@ onMounted(loadHistory);
           </div>
         </div>
 
-        <button
-          v-if="rows.length && !loading"
-          type="button"
-          :class="btn('danger-soft', 'sm', 'no-print')"
-          :disabled="deleting"
-          @click="confirmOpen = true"
-        >
-          <Trash2 class="h-3.5 w-3.5" />
-          Hapus Semua
-        </button>
+        <div class="flex flex-wrap items-center gap-2 no-print">
+          <button
+            v-if="total && !loading"
+            type="button"
+            :class="btn('secondary', 'sm')"
+            :disabled="exportingCsv"
+            @click="eksporRiwayatCsv"
+          >
+            <Loader2 v-if="exportingCsv" class="h-3.5 w-3.5 animate-spin" />
+            <FileSpreadsheet v-else class="h-3.5 w-3.5" />
+            Ekspor CSV
+          </button>
+          <button
+            v-if="summary.total && !loading"
+            type="button"
+            :class="btn('danger-soft', 'sm')"
+            :disabled="deleting"
+            @click="confirmOpen = true"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+            Hapus Semua
+          </button>
+        </div>
       </div>
 
       <!-- Toolbar -->
-      <div v-if="!error && (loading || rows.length)" class="flex flex-col gap-3 border-b border-slate-100 bg-slate-50/60 px-4 py-3 sm:flex-row sm:items-center sm:px-5">
+      <div v-if="!error && (loading || summary.total || hasFilter)" class="flex flex-col gap-3 border-b border-slate-100 bg-slate-50/60 px-4 py-3 sm:flex-row sm:items-center sm:px-5">
         <div class="relative flex-1">
           <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <input
@@ -403,7 +476,7 @@ onMounted(loadHistory);
 
       <div v-else class="px-4">
         <EmptyState
-          :icon="error ? AlertTriangle : filtered.length ? Search : History"
+          :icon="error ? AlertTriangle : hasFilter ? Search : History"
           :title="emptyTitle"
           :description="emptyDescription"
         >
@@ -412,7 +485,7 @@ onMounted(loadHistory);
               <RefreshCw class="h-3.5 w-3.5" />
               Coba Lagi
             </button>
-            <RouterLink v-else-if="!rows.length" to="/upload" :class="btn('primary', 'sm')">
+            <RouterLink v-else-if="!summary.total && !hasFilter" to="/upload" :class="btn('primary', 'sm')">
               <CloudUpload class="h-3.5 w-3.5" />
               Unggah Dokumen
             </RouterLink>
@@ -440,7 +513,7 @@ onMounted(loadHistory);
       <div class="flex gap-3 rounded-xl bg-rose-50 p-4 text-sm text-rose-800">
         <AlertTriangle class="mt-0.5 h-5 w-5 shrink-0" />
         <p>
-          Semua <strong>{{ rows.length }} pemeriksaan</strong> beserta berkas dan hasil analisisnya
+          Semua <strong>{{ summary.total }} pemeriksaan</strong> beserta berkas dan hasil analisisnya
           akan dihapus dari server.
         </p>
       </div>

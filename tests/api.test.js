@@ -18,8 +18,12 @@ const { createApp } = require('../backend/app');
  * Tidak memerlukan pustaka eksternal.
  */
 function buatPdfMinimal(teks) {
-  const escaped = String(teks).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
-  const stream = `BT\n/F1 12 Tf\n50 720 Td\n(${escaped}) Tj\nET\n`;
+  const baris = String(teks).split(/\r?\n/);
+  const perintahBaris = baris.map((line, idx) => {
+    const escaped = line.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+    return idx === 0 ? `(${escaped}) Tj` : `0 -16 Td\n(${escaped}) Tj`;
+  }).join('\n');
+  const stream = `BT\n/F1 10 Tf\n40 740 Td\n${perintahBaris}\nET\n`;
   const objects = [
     '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
     '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
@@ -62,7 +66,7 @@ function stopServer(server) {
 async function fetchJson(url, options = {}) {
   const res = await fetch(url, options);
   const text = await res.text();
-  let json = null;
+  let json;
   try {
     json = text ? JSON.parse(text) : null;
   } catch {
@@ -564,6 +568,7 @@ describe('Langganan & Pembayaran Premium (Kuota, Transfer Manual, Midtrans Webho
   let server;
   let baseUrl;
   let cleanup;
+  let dbRef;
   let mockMidtransServer;
   let mockMidtransUrl;
 
@@ -640,6 +645,7 @@ describe('Langganan & Pembayaran Premium (Kuota, Transfer Manual, Midtrans Webho
       MIDTRANS_API_URL: mockMidtransUrl,
     });
     cleanup = instance.cleanup;
+    dbRef = instance.db;
     const started = await startServer(instance.app);
     server = started.server;
     baseUrl = started.baseUrl;
@@ -947,6 +953,95 @@ describe('Langganan & Pembayaran Premium (Kuota, Transfer Manual, Midtrans Webho
     assert.equal(downgrade.status, 200);
     assert.equal(downgrade.json.user.is_premium, false);
   });
+
+  it('Transaksi pending yang melewati kadaluarsa_pada otomatis menjadi expired di seluruh endpoint pembayaran & admin', async () => {
+    const lampau = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+
+    // Buat 2 transaksi overdue: satu untuk uji GET /api/payments/history & detail, satu lagi untuk upload/verify
+    const txOverdueA = dbRef.createTransaction({
+      id: 'INV-20261206-APIEXP01',
+      user_id: mhsId,
+      paket_kode: 'premium_bulanan',
+      paket_nama: 'Premium Bulanan',
+      nominal: 25000,
+      durasi_hari: 30,
+      metode: 'manual',
+      status: 'pending',
+      kadaluarsa_pada: lampau,
+      created_at: lampau,
+      updated_at: lampau,
+    });
+    const txOverdueB = dbRef.createTransaction({
+      id: 'INV-20261206-APIEXP02',
+      user_id: mhsId,
+      paket_kode: 'premium_semester',
+      paket_nama: 'Premium Semester',
+      nominal: 100000,
+      durasi_hari: 180,
+      metode: 'manual',
+      status: 'pending',
+      kadaluarsa_pada: lampau,
+      created_at: lampau,
+      updated_at: lampau,
+    });
+
+    // 1. GET /api/payments/:id otomatis menandai expired
+    const detailA = await fetchJson(`${baseUrl}/api/payments/${txOverdueA.id}`, {
+      headers: { Authorization: `Bearer ${mhsToken}` },
+    });
+    assert.equal(detailA.status, 200);
+    assert.equal(detailA.json.transaction.status, 'expired');
+
+    // 2. POST /api/payments/:id/proof pada transaksi overdue otomatis menandai expired & menolak HTTP 400
+    const proofForm = new FormData();
+    proofForm.append('file', new Blob([VALID_PNG], { type: 'image/png' }), 'terlambat.png');
+    const upProof = await fetchJson(`${baseUrl}/api/payments/${txOverdueB.id}/proof`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mhsToken}` },
+      body: proofForm,
+    });
+    assert.equal(upProof.status, 400);
+    assert.equal(upProof.json.detail.code, 'TRANSACTION_EXPIRED');
+
+    // 3. PATCH /api/admin/payments/:id/verify (approve) pada transaksi expired ditolak HTTP 400
+    const verifyExpired = await fetchJson(`${baseUrl}/api/admin/payments/${txOverdueB.id}/verify`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ aksi: 'approve' }),
+    });
+    assert.equal(verifyExpired.status, 400);
+    assert.equal(verifyExpired.json.detail.code, 'TRANSACTION_EXPIRED');
+
+    // 4. GET /api/payments/history dan GET /api/admin/payments melaporkan status expired secara akurat
+    const userHist = await fetchJson(`${baseUrl}/api/payments/history`, {
+      headers: { Authorization: `Bearer ${mhsToken}` },
+    });
+    assert.equal(userHist.status, 200);
+    assert.equal(userHist.json.data.find((t) => t.id === txOverdueA.id).status, 'expired');
+    assert.equal(userHist.json.data.find((t) => t.id === txOverdueB.id).status, 'expired');
+
+    const adminPay = await fetchJson(`${baseUrl}/api/admin/payments?status=expired`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminPay.status, 200);
+    assert.ok(adminPay.json.total >= 2);
+    assert.ok(adminPay.json.ringkasan.expired >= 2);
+
+    // 5. Checkout baru untuk premium_bulanan berhasil karena invoice lama sudah expired
+    const freshCo = await fetchJson(`${baseUrl}/api/payments/checkout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${mhsToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ paket_kode: 'premium_bulanan', metode: 'manual' }),
+    });
+    assert.equal(freshCo.status, 201);
+    assert.equal(freshCo.json.transaction.status, 'pending');
+  });
 });
 
 
@@ -1127,5 +1222,989 @@ describe('Pemisahan Login Admin & Mahasiswa', () => {
       body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123', peran: 'Administrator' }),
     });
     assert.equal(userOnAdminLogin.status, 403);
+  });
+});
+
+describe('Peningkatan Analisis Akademik (Struktur Proposal vs Laporan, Pengecualian, Parafrase & Referensi Eksternal)', () => {
+  let tmpDir;
+  let server;
+  let baseUrl;
+  let cleanup;
+  let mockCrossrefServer;
+  let mockCrossrefMode = 'ok';
+  let tokenA;
+  let tokenB;
+
+  before(async () => {
+    mockCrossrefServer = http.createServer((req, res) => {
+      if (mockCrossrefMode === 'error') {
+        res.statusCode = 503;
+        res.end('Service Unavailable');
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        message: {
+          items: [
+            {
+              DOI: '10.1234/ta-plagiarisme-2025',
+              title: ['Sistem Deteksi Plagiarisme Proposal Tugas Akhir Berbasis Kecerdasan Buatan'],
+              author: [{ given: 'Rudi', family: 'Hartono' }],
+              issued: { 'date-parts': [[2025]] },
+              'container-title': ['Jurnal Rekayasa Perangkat Lunak'],
+              URL: 'https://doi.org/10.1234/ta-plagiarisme-2025',
+            },
+          ],
+        },
+      }));
+    });
+    await new Promise((resolve) => mockCrossrefServer.listen(0, '127.0.0.1', resolve));
+    const mockCrossrefUrl = `http://127.0.0.1:${mockCrossrefServer.address().port}/works`;
+
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-acad-test-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      LLM_FALLBACK_SIMULASI: 'true',
+      AUTH_SECRET: 'academic-enhancements-test-secret',
+      RATE_LIMIT_DISABLED: 'true',
+      FREE_QUOTA_PER_MONTH: '20',
+      EXTERNAL_REF_CHECK_ENABLED: 'true',
+      EXTERNAL_REF_PROVIDER: 'crossref',
+      EXTERNAL_REF_TIMEOUT_MS: '2000',
+      EXTERNAL_REF_CROSSREF_URL: mockCrossrefUrl,
+    });
+    cleanup = instance.cleanup;
+    const started = await startServer(instance.app);
+    server = started.server;
+    baseUrl = started.baseUrl;
+
+    for (const [nama, nim, email] of [
+      ['Mahasiswa Akademik A', '11244001', 'acadA@example.com'],
+      ['Mahasiswa Akademik B', '11244002', 'acadB@example.com'],
+    ]) {
+      await fetchJson(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nama, nim, email, password: 'password123' }),
+      });
+      const login = await fetchJson(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password: 'password123' }),
+      });
+      if (email === 'acadA@example.com') tokenA = login.json.token;
+      else tokenB = login.json.token;
+    }
+  });
+
+  after(async () => {
+    if (server) await stopServer(server);
+    if (mockCrossrefServer) await stopServer(mockCrossrefServer);
+    if (cleanup) cleanup();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('Membedakan struktur Proposal (5 bagian) vs Laporan Tugas Akhir (8 bagian) serta melampirkan referensi eksternal Crossref', async () => {
+    const teks = 'Sistem deteksi plagiarisme proposal tugas akhir berbasis kecerdasan buatan ini dirancang untuk menguji keaslian dokumen ilmiah mahasiswa.';
+
+    const formProp = new FormData();
+    formProp.append('judul', 'Sistem Deteksi Plagiarisme Proposal Tugas Akhir');
+    formProp.append('jenis_dokumen', 'proposal');
+    formProp.append('file', new Blob([buatPdfMinimal(teks)], { type: 'application/pdf' }), 'proposal.pdf');
+
+    const upProp = await fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: formProp,
+    });
+    assert.equal(upProp.status, 201);
+    assert.equal(Object.keys(upProp.json.structure_analysis).length, 5);
+    assert.ok('Daftar Pustaka' in upProp.json.structure_analysis);
+    assert.equal('Bab IV Hasil dan Pembahasan' in upProp.json.structure_analysis, false);
+    assert.equal(upProp.json.external_references.status, 'berhasil');
+    assert.equal(upProp.json.external_references.referensi.length, 1);
+    assert.equal(upProp.json.external_references.referensi[0].doi, '10.1234/ta-plagiarisme-2025');
+
+    // Tersimpan di SQLite saat diambil ulang via GET /api/results/:id
+    const detailProp = await fetchJson(`${baseUrl}/api/results/${upProp.json.id}`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(detailProp.status, 200);
+    assert.equal(detailProp.json.external_references.referensi.length, 1);
+
+    // Upload jenis Laporan Tugas Akhir -> 8 bagian struktur
+    const formLap = new FormData();
+    formLap.append('judul', 'Laporan Akhir Implementasi Sistem Monitoring Kampus');
+    formLap.append('jenis_dokumen', 'laporan');
+    formLap.append('file', new Blob([buatPdfMinimal(
+      'Laporan tugas akhir ini menguraikan hasil pengujian sistem monitoring jaringan komputer pada gedung perkuliahan utama.',
+    )], { type: 'application/pdf' }), 'laporan.pdf');
+
+    const upLap = await fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: formLap,
+    });
+    assert.equal(upLap.status, 201);
+    assert.equal(Object.keys(upLap.json.structure_analysis).length, 8);
+    assert.ok('Abstrak' in upLap.json.structure_analysis);
+    assert.ok('Bab IV Hasil dan Pembahasan' in upLap.json.structure_analysis);
+    assert.ok('Bab V Kesimpulan dan Saran' in upLap.json.structure_analysis);
+    assert.ok('Daftar Pustaka' in upLap.json.structure_analysis);
+  });
+
+  it('Opsi pengecualian Daftar Pustaka & kutipan langsung, deteksi parafrase korpus, dan ketahanan non-blocking saat Crossref error', async () => {
+    // 1. Mahasiswa A mengunggah dokumen sumber dengan kutipan langsung & daftar pustaka
+    const kutipan = '"Kecerdasan buatan adalah bidang ilmu komputer yang membangun sistem pemecahan masalah kompleks secara otomatis."';
+    const daftarPustaka = [
+      'Daftar Pustaka',
+      'Russell, S., & Norvig, P. (2021). Artificial Intelligence: A Modern Approach. Pearson Education.',
+      'Goodfellow, I., Bengio, Y., & Courville, A. (2016). Deep Learning. MIT Press.',
+    ].join('\n');
+    const teksA = [
+      'Penelitian ini mengembangkan sistem keamanan jaringan lokal kampus.',
+      kutipan,
+      daftarPustaka,
+    ].join('\n');
+
+    const formA = new FormData();
+    formA.append('judul', 'Keamanan Jaringan Kampus Modern');
+    formA.append('jenis_dokumen', 'proposal');
+    formA.append('file', new Blob([buatPdfMinimal(teksA)], { type: 'application/pdf' }), 'sumber-a.pdf');
+    assert.equal((await fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: formA,
+    })).status, 201);
+
+    // 2. Mahasiswa B mengunggah dokumen berbeda tetapi berbagi kutipan & daftar pustaka yang sama
+    const teksB = [
+      'Kajian ini merancang sensor kelembaban tanah otomatis pertanian.',
+      kutipan,
+      daftarPustaka,
+    ].join('\n');
+
+    // 2a. Dengan filter pengecualian AKTIF -> skor korpus = 0% (bebas false positive)
+    const formBFilterOn = new FormData();
+    formBFilterOn.append('judul', 'Sensor Kelembaban Tanah Otomatis');
+    formBFilterOn.append('jenis_dokumen', 'proposal');
+    formBFilterOn.append('abaikan_daftar_pustaka', 'true');
+    formBFilterOn.append('abaikan_kutipan', 'true');
+    formBFilterOn.append('file', new Blob([buatPdfMinimal(teksB)], { type: 'application/pdf' }), 'b-filter-on.pdf');
+
+    const upBOn = await fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenB}` },
+      body: formBFilterOn,
+    });
+    assert.equal(upBOn.status, 201);
+    assert.equal(upBOn.json.corpus_similarity.skor_korpus, 0);
+    assert.equal(upBOn.json.filter_pengecualian.abaikan_daftar_pustaka, true);
+    assert.equal(upBOn.json.filter_pengecualian.abaikan_kutipan, true);
+    assert.equal(upBOn.json.filter_pengecualian.daftar_pustaka_dipangkas, true);
+    assert.equal(upBOn.json.filter_pengecualian.jumlah_kutipan_dihapus, 1);
+
+    // 2b. Dengan filter pengecualian NONAKTIF -> skor korpus naik akibat kutipan + daftar pustaka
+    mockCrossrefMode = 'error'; // Sekaligus uji non-blocking saat Crossref mengembalikan HTTP 503
+    const formBFilterOff = new FormData();
+    formBFilterOff.append('judul', 'Sensor Kelembaban Tanpa Filter');
+    formBFilterOff.append('jenis_dokumen', 'proposal');
+    formBFilterOff.append('abaikan_daftar_pustaka', 'false');
+    formBFilterOff.append('abaikan_kutipan', 'false');
+    formBFilterOff.append('file', new Blob([buatPdfMinimal(teksB)], { type: 'application/pdf' }), 'b-filter-off.pdf');
+
+    const upBOff = await fetchJson(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenB}` },
+      body: formBFilterOff,
+    });
+    assert.equal(upBOff.status, 201);
+    assert.ok(upBOff.json.corpus_similarity.skor_korpus >= 30);
+    assert.equal(upBOff.json.external_references.status, 'gagal_non_blocking');
+    assert.deepEqual(upBOff.json.external_references.referensi, []);
+  });
+});
+
+describe('Upload Asinkron (/api/upload/async & /api/jobs/:id), Server-Side Pagination & Status Storage /api/health', () => {
+  let tmpDir;
+  let server;
+  let baseUrl;
+  let cleanup;
+  let tokenA;
+  let tokenB;
+  let adminToken;
+
+  async function tungguJobSelesai(jobId, token, maxAttempt = 40) {
+    for (let i = 0; i < maxAttempt; i += 1) {
+      const res = await fetchJson(`${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(res.status, 200);
+      if (['completed', 'failed'].includes(res.json.job.status)) {
+        return res.json.job;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error(`Job ${jobId} tidak selesai dalam batas waktu pengujian.`);
+  }
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-async-test-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      LLM_FALLBACK_SIMULASI: 'true',
+      AUTH_SECRET: 'async-job-test-secret',
+      RATE_LIMIT_DISABLED: 'true',
+      FREE_QUOTA_PER_MONTH: '10',
+    });
+    cleanup = instance.cleanup;
+    const started = await startServer(instance.app);
+    server = started.server;
+    baseUrl = started.baseUrl;
+
+    for (const [nama, nim, email] of [
+      ['Mahasiswa Async A', '11245001', 'asyncA@example.com'],
+      ['Mahasiswa Async B', '11245002', 'asyncB@example.com'],
+    ]) {
+      await fetchJson(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nama, nim, email, password: 'password123' }),
+      });
+      const login = await fetchJson(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password: 'password123' }),
+      });
+      if (email === 'asyncA@example.com') tokenA = login.json.token;
+      else tokenB = login.json.token;
+    }
+
+    const loginAdm = await fetchJson(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@example.com', password: 'admin123', peran: 'Administrator' }),
+    });
+    adminToken = loginAdm.json.token;
+  });
+
+  after(async () => {
+    if (server) await stopServer(server);
+    if (cleanup) cleanup();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('GET /api/health melaporkan storage_persistent=true secara normal dan storage_persistent=false dengan peringatan di mode Vercel', async () => {
+    const normalHealth = await fetchJson(`${baseUrl}/api/health`);
+    assert.equal(normalHealth.status, 200);
+    assert.equal(normalHealth.json.storage_persistent, true);
+    assert.equal(normalHealth.json.storage_mode, 'persistent-disk');
+    assert.equal(normalHealth.json.peringatan_penyimpanan, null);
+
+    const vercelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vercel-health-'));
+    const vercelApp = createApp({
+      VERCEL: '1',
+      DATA_DIR: vercelDir,
+      AUTH_SECRET: 'vercel-health-secret',
+    });
+    const startedV = await startServer(vercelApp.app);
+    try {
+      const vh = await fetchJson(`${startedV.baseUrl}/api/health`);
+      assert.equal(vh.status, 200);
+      assert.equal(vh.json.storage_persistent, false);
+      assert.equal(vh.json.storage_mode, 'ephemeral-tmp');
+      assert.match(vh.json.peringatan_penyimpanan || '', /\/tmp|Vercel/i);
+    } finally {
+      await stopServer(startedV.server);
+      vercelApp.cleanup();
+      fs.rmSync(vercelDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POST /api/upload/async (dan ?async=true) mengembalikan 202, polling /api/jobs/:id hingga completed, serta memproteksi IDOR', async () => {
+    const pdf = buatPdfMinimal(
+      'Proposal penelitian tugas akhir tentang arsitektur unggah dokumen asinkron berbasis job queue dan SQLite.',
+    );
+
+    const form = new FormData();
+    form.append('judul', 'Unggah Asinkron Berbasis Job Queue');
+    form.append('jenis_dokumen', 'proposal');
+    form.append('file', new Blob([pdf], { type: 'application/pdf' }), 'async-1.pdf');
+
+    const accepted = await fetchJson(`${baseUrl}/api/upload/async`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: form,
+    });
+    assert.equal(accepted.status, 202);
+    assert.ok(accepted.json.job_id.startsWith('JOB-'));
+    assert.ok(accepted.json.poll_url.includes(accepted.json.job_id));
+
+    // Proteksi IDOR: Mahasiswa B tidak boleh membaca status job milik Mahasiswa A -> 403
+    const idor = await fetchJson(`${baseUrl}/api/jobs/${accepted.json.job_id}`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(idor.status, 403);
+
+    // Polling sampai selesai oleh pemilik
+    const doneJob = await tungguJobSelesai(accepted.json.job_id, tokenA);
+    assert.equal(doneJob.status, 'completed');
+    assert.equal(doneJob.progress, 100);
+    assert.ok(doneJob.result_id.startsWith('PLG-'));
+    assert.equal(doneJob.result.id, doneJob.result_id);
+
+    // Admin boleh mengakses job milik mahasiswa -> 200
+    const adminRead = await fetchJson(`${baseUrl}/api/jobs/${accepted.json.job_id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminRead.status, 200);
+
+    // Uji ?async=true pada /api/upload juga berjalan asinkron (202)
+    const form2 = new FormData();
+    form2.append('judul', 'Unggah Asinkron Via Query Parameter');
+    form2.append('jenis_dokumen', 'laporan');
+    form2.append('file', new Blob([pdf], { type: 'application/pdf' }), 'async-2.pdf');
+
+    const accepted2 = await fetchJson(`${baseUrl}/api/upload?async=true`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: form2,
+    });
+    assert.equal(accepted2.status, 202);
+    const doneJob2 = await tungguJobSelesai(accepted2.json.job_id, tokenA);
+    assert.equal(doneJob2.status, 'completed');
+    assert.equal(Object.keys(doneJob2.result.structure_analysis).length, 8);
+
+    // Verifikasi server-side pagination di /api/history & /api/admin/documents & /api/admin/histories
+    const hPage1 = await fetchJson(`${baseUrl}/api/history?limit=1&offset=0`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(hPage1.status, 200);
+    assert.equal(hPage1.json.total, 2);
+    assert.equal(hPage1.json.count, 1);
+    assert.equal(hPage1.json.ringkasan.total, 2);
+
+    const adminDocs = await fetchJson(`${baseUrl}/api/admin/documents?limit=1&offset=1`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminDocs.status, 200);
+    assert.equal(adminDocs.json.total, 2);
+    assert.equal(adminDocs.json.count, 1);
+    assert.equal(adminDocs.json.ringkasan.diperiksa, 2);
+  });
+
+  it('Job asinkron yang gagal menandai status failed, membersihkan berkas sementara, dan TIDAK mengurangi kuota', async () => {
+    const failDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-async-fail-'));
+    const failApp = createApp({
+      DATA_DIR: failDir,
+      LLM_FALLBACK_SIMULASI: 'false', // Tanpa API key -> LLM pasti gagal
+      LLM_API_KEY: '',
+      AUTH_SECRET: 'async-fail-secret',
+      RATE_LIMIT_DISABLED: 'true',
+      FREE_QUOTA_PER_MONTH: '3',
+    });
+    const startedFail = await startServer(failApp.app);
+    try {
+      const login = await fetchJson(`${startedFail.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123' }),
+      });
+      const tok = login.json.token;
+
+      const form = new FormData();
+      form.append('judul', 'Dokumen Uji Job Gagal Tanpa API Key');
+      form.append('jenis_dokumen', 'proposal');
+      form.append('file', new Blob([buatPdfMinimal(
+        'Proposal pengujian penanganan kegagalan job asinkron agar file sementara dibersihkan dan kuota tetap utuh.',
+      )], { type: 'application/pdf' }), 'fail-job.pdf');
+
+      const acc = await fetchJson(`${startedFail.baseUrl}/api/upload/async`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}` },
+        body: form,
+      });
+      assert.equal(acc.status, 202);
+
+      // Polling hingga status failed
+      let jobFinal = null;
+      for (let i = 0; i < 40; i += 1) {
+        const poll = await fetchJson(`${startedFail.baseUrl}/api/jobs/${acc.json.job_id}`, {
+          headers: { Authorization: `Bearer ${tok}` },
+        });
+        if (['completed', 'failed'].includes(poll.json.job.status)) {
+          jobFinal = poll.json.job;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(jobFinal);
+      assert.equal(jobFinal.status, 'failed');
+      assert.ok(jobFinal.error && jobFinal.error.message);
+
+      // Kuota TIDAK berkurang (masih 0 terpakai)
+      const sub = await fetchJson(`${startedFail.baseUrl}/api/subscription/me`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(sub.json.subscription.terpakai_bulan_ini, 0);
+
+      // Tidak ada berkas yatim di uploads/
+      const sisaBerkas = fs.readdirSync(path.join(failDir, 'uploads')).filter((f) => f !== 'proofs');
+      assert.deepEqual(sisaBerkas, []);
+    } finally {
+      await stopServer(startedFail.server);
+      failApp.cleanup();
+      fs.rmSync(failDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Keamanan Autentikasi (Forgot/Reset Password, Verifikasi Email, CSP, HttpOnly Cookie & Hardening Seed)', () => {
+  it('Alur forgot-password -> reset-password (anti enumerasi, token sekali pakai, kedaluwarsa, cabut sesi lama) + header CSP', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-reset-test-'));
+    const sentEmails = [];
+    const instance = createApp(
+      {
+        DATA_DIR: tmpDir,
+        AUTH_SECRET: 'reset-password-test-secret',
+        RATE_LIMIT_DISABLED: 'true',
+      },
+      {
+        onEmailSent: (msg) => sentEmails.push(msg),
+      },
+    );
+    const started = await startServer(instance.app);
+
+    try {
+      // 1. Verifikasi header Content-Security-Policy pada respons API
+      const healthRes = await fetchJson(`${started.baseUrl}/api/health`);
+      const csp = healthRes.headers.get('content-security-policy') || '';
+      assert.ok(csp.includes("default-src 'self'"));
+      assert.ok(csp.includes("img-src 'self' data: blob:"));
+      assert.ok(csp.includes("frame-ancestors 'none'"));
+      assert.ok(csp.includes('https://app.sandbox.midtrans.com'));
+
+      // 2. Daftar & login pengguna untuk memperoleh token sesi lama (Bearer + HttpOnly cookie)
+      await fetchJson(`${started.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nama: 'Mahasiswa Reset',
+          email: 'reset.mhs@example.com',
+          password: 'passwordLama123',
+        }),
+      });
+      const loginAwal = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'reset.mhs@example.com', password: 'passwordLama123' }),
+      });
+      assert.equal(loginAwal.status, 200);
+      const oldToken = loginAwal.json.token;
+      const oldCookie = (loginAwal.headers.get('set-cookie') || '').split(';')[0];
+      assert.match(oldCookie, /^ippl_session=/);
+
+      // 3. Forgot password untuk email TIDAK terdaftar -> tetap 200 generik, tidak kirim email, tidak bocorkan token
+      const forgotUnknown = await fetchJson(`${started.baseUrl}/api/auth/forgot-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'tidak.ada@example.com' }),
+      });
+      assert.equal(forgotUnknown.status, 200);
+      assert.equal(forgotUnknown.json.token, undefined);
+      assert.equal(sentEmails.length, 0);
+
+      // 4. Forgot password untuk email valid -> 200 generik (tanpa token di respons HTTP), email terkirim via mailer
+      const forgotValid = await fetchJson(`${started.baseUrl}/api/auth/forgot-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'reset.mhs@example.com' }),
+      });
+      assert.equal(forgotValid.status, 200);
+      assert.equal(forgotValid.json.token, undefined);
+      assert.equal(sentEmails.length, 1);
+      const resetToken = sentEmails[0].meta.token;
+      assert.ok(resetToken && resetToken.length >= 20);
+
+      // 5. Reset password dengan token valid -> 200
+      const resetOk = await fetchJson(`${started.baseUrl}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: resetToken, new_password: 'passwordBaru456!' }),
+      });
+      assert.equal(resetOk.status, 200);
+
+      // 6. Token sesi lama (Bearer maupun HttpOnly cookie) langsung hangus (401)
+      const oldBearerCheck = await fetchJson(`${started.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${oldToken}` },
+      });
+      assert.equal(oldBearerCheck.status, 401);
+
+      const oldCookieCheck = await fetchJson(`${started.baseUrl}/api/auth/me`, {
+        headers: { Cookie: oldCookie },
+      });
+      assert.equal(oldCookieCheck.status, 401);
+
+      // 7. Token reset yang sama tidak bisa dipakai ulang -> 400 RESET_TOKEN_USED
+      const replay = await fetchJson(`${started.baseUrl}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: resetToken, new_password: 'passwordLain789!' }),
+      });
+      assert.equal(replay.status, 400);
+      assert.equal(replay.json.detail.code, 'RESET_TOKEN_USED');
+
+      // 8. Token reset kedaluwarsa ditolak -> 400 RESET_TOKEN_EXPIRED
+      const expiredRaw = 'token-kedaluwarsa-uji-12345';
+      const userObj = instance.db.findUserByEmail('reset.mhs@example.com');
+      instance.db.createPasswordResetToken({
+        id: 'RST-EXPIRED1',
+        user_id: userObj.id,
+        token_hash: crypto.createHash('sha256').update(expiredRaw).digest('hex'),
+        expires_at: new Date(Date.now() - 60_000).toISOString(),
+        created_at: new Date(Date.now() - 120_000).toISOString(),
+      });
+      const expiredRes = await fetchJson(`${started.baseUrl}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: expiredRaw, new_password: 'passwordLain789!' }),
+      });
+      assert.equal(expiredRes.status, 400);
+      assert.equal(expiredRes.json.detail.code, 'RESET_TOKEN_EXPIRED');
+
+      // 9. Login dengan password lama gagal (401), login dengan password baru sukses (200)
+      assert.equal((await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'reset.mhs@example.com', password: 'passwordLama123' }),
+      })).status, 401);
+
+      const loginBaru = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'reset.mhs@example.com', password: 'passwordBaru456!' }),
+      });
+      assert.equal(loginBaru.status, 200);
+    } finally {
+      await stopServer(started.server);
+      instance.cleanup();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Verifikasi email saat EMAIL_VERIFICATION_REQUIRED=true memblokir login sebelum verifikasi dan sukses sesudahnya', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-verify-test-'));
+    const sentEmails = [];
+    const instance = createApp(
+      {
+        DATA_DIR: tmpDir,
+        AUTH_SECRET: 'email-verify-test-secret',
+        RATE_LIMIT_DISABLED: 'true',
+        EMAIL_VERIFICATION_REQUIRED: 'true',
+      },
+      {
+        onEmailSent: (msg) => sentEmails.push(msg),
+      },
+    );
+    const started = await startServer(instance.app);
+
+    try {
+      // 1. Registrasi menghasilkan akun belum terverifikasi & mengirim email verifikasi
+      const reg = await fetchJson(`${started.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nama: 'Mahasiswa Verifikasi',
+          email: 'verify.mhs@example.com',
+          password: 'password123',
+        }),
+      });
+      assert.equal(reg.status, 201);
+      assert.equal(reg.json.verification_required, true);
+      assert.equal(reg.json.user.email_verified, false);
+      assert.equal(sentEmails.length, 1);
+
+      // 2. Login sebelum verifikasi ditolak 403 EMAIL_NOT_VERIFIED
+      const blockedLogin = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'verify.mhs@example.com', password: 'password123' }),
+      });
+      assert.equal(blockedLogin.status, 403);
+      assert.equal(blockedLogin.json.detail.code, 'EMAIL_NOT_VERIFIED');
+
+      // 3. Kirim ulang verifikasi menerbitkan token baru (token lama menjadi tidak berlaku)
+      const firstToken = sentEmails[0].meta.token;
+      const resend = await fetchJson(`${started.baseUrl}/api/auth/resend-verification`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'verify.mhs@example.com' }),
+      });
+      assert.equal(resend.status, 200);
+      assert.equal(sentEmails.length, 2);
+      const secondToken = sentEmails[1].meta.token;
+
+      const oldVerify = await fetchJson(`${started.baseUrl}/api/auth/verify-email`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: firstToken }),
+      });
+      assert.equal(oldVerify.status, 400);
+
+      // 4. Verifikasi dengan token terbaru sukses -> login berhasil & set HttpOnly cookie
+      const okVerify = await fetchJson(`${started.baseUrl}/api/auth/verify-email`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: secondToken }),
+      });
+      assert.equal(okVerify.status, 200);
+      assert.equal(okVerify.json.user.email_verified, true);
+
+      const okLogin = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'verify.mhs@example.com', password: 'password123' }),
+      });
+      assert.equal(okLogin.status, 200);
+      const cookiePair = (okLogin.headers.get('set-cookie') || '').split(';')[0];
+      const meByCookie = await fetchJson(`${started.baseUrl}/api/auth/me`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(meByCookie.status, 200);
+      assert.equal(meByCookie.json.user.email, 'verify.mhs@example.com');
+    } finally {
+      await stopServer(started.server);
+      instance.cleanup();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Hardening seed admin via env (SEED_ADMIN_EMAIL/PASSWORD & SEED_DEMO_USERS=false) serta default_password_warning', async () => {
+    // 1. Mode hardening produksi: custom admin + tanpa demo mahasiswa
+    const hardenedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-seed-hard-'));
+    const hardenedApp = createApp({
+      DATA_DIR: hardenedDir,
+      AUTH_SECRET: 'seed-hardened-secret',
+      RATE_LIMIT_DISABLED: 'true',
+      SEED_ADMIN_EMAIL: 'security.admin@kampus.ac.id',
+      SEED_ADMIN_PASSWORD: 'KuatSekali#2026!',
+      SEED_DEMO_USERS: 'false',
+    });
+    const startedHard = await startServer(hardenedApp.app);
+
+    try {
+      const h = await fetchJson(`${startedHard.baseUrl}/api/health`);
+      assert.equal(h.json.total_pengguna, 1); // hanya admin, tanpa demo mahasiswa
+
+      // Akun demo mahasiswa tidak dibuat
+      const demoLogin = await fetchJson(`${startedHard.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123' }),
+      });
+      assert.equal(demoLogin.status, 401);
+
+      // Login admin custom via HttpOnly cookie -> default_password_warning === false
+      const admLogin = await fetchJson(`${startedHard.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'security.admin@kampus.ac.id',
+          password: 'KuatSekali#2026!',
+          peran: 'Administrator',
+        }),
+      });
+      assert.equal(admLogin.status, 200);
+      assert.equal(admLogin.json.default_password_warning, false);
+
+      const cookiePair = (admLogin.headers.get('set-cookie') || '').split(';')[0];
+      assert.match(admLogin.headers.get('set-cookie') || '', /HttpOnly/i);
+
+      const meCookie = await fetchJson(`${startedHard.baseUrl}/api/auth/me`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(meCookie.status, 200);
+      assert.equal(meCookie.json.default_password_warning, false);
+      assert.equal(meCookie.json.user.email, 'security.admin@kampus.ac.id');
+    } finally {
+      await stopServer(startedHard.server);
+      hardenedApp.cleanup();
+      fs.rmSync(hardenedDir, { recursive: true, force: true });
+    }
+
+    // 2. Mode default (admin123) memunculkan default_password_warning: true di /api/auth/me
+    const defDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-seed-def-'));
+    const defApp = createApp({
+      DATA_DIR: defDir,
+      AUTH_SECRET: 'seed-default-secret',
+      RATE_LIMIT_DISABLED: 'true',
+    });
+    const startedDef = await startServer(defApp.app);
+    try {
+      const admDef = await fetchJson(`${startedDef.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'admin@example.com', password: 'admin123', peran: 'Administrator' }),
+      });
+      assert.equal(admDef.status, 200);
+      assert.equal(admDef.json.default_password_warning, true);
+
+      const meDef = await fetchJson(`${startedDef.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${admDef.json.token}` },
+      });
+      assert.equal(meDef.status, 200);
+      assert.equal(meDef.json.default_password_warning, true);
+    } finally {
+      await stopServer(startedDef.server);
+      defApp.cleanup();
+      fs.rmSync(defDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Pratinjau Teks (/api/results/:id/text), Paket & Rekening Admin, serta Audit Log', () => {
+  it('GET /api/results/:id/text mengembalikan teks lengkap + highlights untuk pemilik/admin dan 403 untuk akun lain (IDOR)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-text-preview-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      LLM_FALLBACK_SIMULASI: 'true',
+      AUTH_SECRET: 'text-preview-test-secret',
+      RATE_LIMIT_DISABLED: 'true',
+    });
+    const started = await startServer(instance.app);
+
+    try {
+      // Login mahasiswa A (bawaan), daftar mahasiswa B, login admin
+      const loginA = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123' }),
+      });
+      const tokenA = loginA.json.token;
+
+      await fetchJson(`${started.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nama: 'Mahasiswa Lain',
+          nim: '11249999',
+          email: 'other.student@example.com',
+          password: 'password123',
+        }),
+      });
+      const loginB = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'other.student@example.com', password: 'password123' }),
+      });
+      const tokenB = loginB.json.token;
+
+      const loginAdm = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'admin@example.com', password: 'admin123', peran: 'Administrator' }),
+      });
+      const adminToken = loginAdm.json.token;
+
+      // Mahasiswa A unggah dokumen
+      const teksAsli = 'Bab I Pendahuluan membahas deteksi plagiarisme dokumen tugas akhir berbasis analisis teks dan korpus.';
+      const form = new FormData();
+      form.append('judul', 'Dokumen Pratinjau Teks');
+      form.append('jenis_dokumen', 'proposal');
+      form.append('file', new Blob([buatPdfMinimal(teksAsli)], { type: 'application/pdf' }), 'preview.pdf');
+
+      const uploadRes = await fetchJson(`${started.baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenA}` },
+        body: form,
+      });
+      assert.equal(uploadRes.status, 201);
+      const docId = uploadRes.json.id;
+
+      // Pemilik dapat membaca teks lengkap + highlights
+      const ownerText = await fetchJson(`${started.baseUrl}/api/results/${docId}/text`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      assert.equal(ownerText.status, 200);
+      assert.equal(ownerText.json.id, docId);
+      assert.equal(ownerText.json.teks_penuh_tersedia, true);
+      assert.match(ownerText.json.teks_lengkap, /deteksi plagiarisme dokumen tugas akhir/i);
+      assert.ok(Array.isArray(ownerText.json.highlights));
+
+      // Mahasiswa lain ditolak 403 (proteksi IDOR)
+      const idorText = await fetchJson(`${started.baseUrl}/api/results/${docId}/text`, {
+        headers: { Authorization: `Bearer ${tokenB}` },
+      });
+      assert.equal(idorText.status, 403);
+
+      // Admin diizinkan membaca teks dokumen mahasiswa
+      const adminText = await fetchJson(`${started.baseUrl}/api/results/${docId}/text`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(adminText.status, 200);
+      assert.equal(adminText.json.id, docId);
+
+      // Tanpa autentikasi -> 401
+      const unauth = await fetchJson(`${started.baseUrl}/api/results/${docId}/text`);
+      assert.equal(unauth.status, 401);
+    } finally {
+      await stopServer(started.server);
+      instance.cleanup();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Admin dapat memperbarui paket & rekening (bertahan saat DB dibuka ulang) dan seluruh aksi tercatat di /api/admin/audit-logs', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-admin-plans-audit-'));
+    const envCfg = {
+      DATA_DIR: tmpDir,
+      LLM_FALLBACK_SIMULASI: 'true',
+      AUTH_SECRET: 'admin-plans-audit-secret',
+      RATE_LIMIT_DISABLED: 'true',
+    };
+
+    const instance1 = createApp(envCfg);
+    const started1 = await startServer(instance1.app);
+
+    try {
+      const loginAdm = await fetchJson(`${started1.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'admin@example.com', password: 'admin123', peran: 'Administrator' }),
+      });
+      const adminToken = loginAdm.json.token;
+
+      // 1. GET /api/admin/plans
+      const plansRes = await fetchJson(`${started1.baseUrl}/api/admin/plans`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(plansRes.status, 200);
+      assert.ok(plansRes.json.data.length >= 2);
+
+      // 2. PATCH /api/admin/plans/premium_bulanan
+      const updPlan = await fetchJson(`${started1.baseUrl}/api/admin/plans/premium_bulanan`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          nama: 'Premium Pro Bulanan',
+          harga: 35000,
+          durasi_hari: 30,
+          kuota_bulanan: null,
+          maks_ukuran_mb: 75,
+          fitur: ['Pemeriksaan tanpa batas', 'Maksimal 75 MB'],
+          unggulan: true,
+          aktif: true,
+        }),
+      });
+      assert.equal(updPlan.status, 200);
+      assert.equal(updPlan.json.plan.harga, 35000);
+      assert.equal(updPlan.json.plan.maks_ukuran_mb, 75);
+
+      // 3. PATCH /api/admin/payment-settings
+      const updPay = await fetchJson(`${started1.baseUrl}/api/admin/payment-settings`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          manual_aktif: true,
+          bank_name: 'Bank Mandiri',
+          bank_account: '1300098765432',
+          bank_holder: 'LPPM Kampus',
+          ewallet_info: 'QRIS / Dana 081299990000',
+          expiry_hours: 48,
+        }),
+      });
+      assert.equal(updPay.status, 200);
+      assert.equal(updPay.json.settings.bank_name, 'Bank Mandiri');
+      assert.equal(updPay.json.settings.expiry_hours, 48);
+
+      // 4. Verifikasi perubahan rekening tercermin pada endpoint publik GET /api/plans
+      const pubPlans = await fetchJson(`${started1.baseUrl}/api/plans`);
+      assert.equal(pubPlans.status, 200);
+      assert.equal(pubPlans.json.payment_config.rekening.bank, 'Bank Mandiri');
+      assert.equal(pubPlans.json.payment_config.rekening.nomor, '1300098765432');
+      assert.equal(pubPlans.json.payment_config.batas_waktu_jam, 48);
+
+      // 5. Picu aksi admin tambahan (AI config & user status) untuk menguji audit log
+      const aiRes = await fetchJson(`${started1.baseUrl}/api/admin/ai-config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          aktif: false,
+          penyedia: 'openai',
+          model: 'gpt-4o-mini',
+          timeout: 60,
+        }),
+      });
+      assert.equal(aiRes.status, 200);
+
+      const mhsUser = instance1.db.findUserByEmail('aditiya@example.com');
+      const statusRes = await fetchJson(`${started1.baseUrl}/api/admin/users/${mhsUser.id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'Nonaktif' }),
+      });
+      assert.equal(statusRes.status, 200);
+
+      // 6. Cek GET /api/admin/audit-logs (filter aksi, pencarian q, dan pagination)
+      const auditAll = await fetchJson(`${started1.baseUrl}/api/admin/audit-logs?limit=2&offset=0`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(auditAll.status, 200);
+      assert.ok(auditAll.json.total >= 4);
+      assert.equal(auditAll.json.count, 2);
+      assert.ok(auditAll.json.aksi_tersedia.includes('PLAN_UPDATED'));
+      assert.ok(auditAll.json.aksi_tersedia.includes('PAYMENT_SETTINGS_UPDATED'));
+      assert.ok(auditAll.json.aksi_tersedia.includes('AI_CONFIG_UPDATED'));
+      assert.ok(auditAll.json.aksi_tersedia.includes('USER_STATUS_UPDATED'));
+
+      const auditPlanOnly = await fetchJson(`${started1.baseUrl}/api/admin/audit-logs?aksi=PLAN_UPDATED`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(auditPlanOnly.status, 200);
+      assert.equal(auditPlanOnly.json.total, 1);
+      assert.equal(auditPlanOnly.json.data[0].target_id, 'premium_bulanan');
+      assert.equal(auditPlanOnly.json.data[0].detail.harga, 35000);
+
+      const auditSearch = await fetchJson(`${started1.baseUrl}/api/admin/audit-logs?q=Mandiri`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(auditSearch.status, 200);
+      assert.equal(auditSearch.json.total, 1);
+      assert.equal(auditSearch.json.data[0].aksi, 'PAYMENT_SETTINGS_UPDATED');
+    } finally {
+      await stopServer(started1.server);
+      instance1.cleanup();
+    }
+
+    // 7. Reopen DB / restart aplikasi pada DATA_DIR yang sama -> pastikan edit paket & rekening TIDAK tertimpa seed!
+    const instance2 = createApp(envCfg);
+    const started2 = await startServer(instance2.app);
+    try {
+      const pubAfterRestart = await fetchJson(`${started2.baseUrl}/api/plans`);
+      assert.equal(pubAfterRestart.status, 200);
+      const premPlan = pubAfterRestart.json.plans.find((p) => p.kode === 'premium_bulanan');
+      assert.ok(premPlan);
+      assert.equal(premPlan.nama, 'Premium Pro Bulanan');
+      assert.equal(premPlan.harga, 35000);
+      assert.equal(premPlan.maks_ukuran_mb, 75);
+      assert.equal(pubAfterRestart.json.payment_config.rekening.bank, 'Bank Mandiri');
+      assert.equal(pubAfterRestart.json.payment_config.rekening.nomor, '1300098765432');
+    } finally {
+      await stopServer(started2.server);
+      instance2.cleanup();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

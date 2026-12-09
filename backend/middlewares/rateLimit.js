@@ -9,6 +9,7 @@ function createRateLimiter({
   max = 100,
   message = 'Terlalu banyak permintaan. Silakan coba lagi beberapa saat lagi.',
   keyGenerator = (req) => req.ip || req.socket?.remoteAddress || 'unknown',
+  skipSuccessfulRequests = false,
   disabled = false,
 } = {}) {
   const buckets = new Map();
@@ -48,6 +49,15 @@ function createRateLimiter({
         status: 'error',
         message,
         detail: { retry_after_seconds: resetSeconds },
+      });
+    }
+
+    if (skipSuccessfulRequests && typeof res.on === 'function') {
+      const currentEntry = entry;
+      res.on('finish', () => {
+        if (res.statusCode < 400 && currentEntry.count > 0) {
+          currentEntry.count -= 1;
+        }
       });
     }
 

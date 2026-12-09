@@ -55,10 +55,23 @@ function createApp(configOverrides = {}) {
   const externalReferencesService = createExternalReferencesService({ config });
   const paymentService = createPaymentService({ config, db, aiConfigService });
 
+  function ambilIpKlien(req) {
+    if (config.IS_VERCEL) {
+      const vercelFwd = String(req.get?.('x-vercel-forwarded-for') || '').split(',')[0].trim();
+      if (vercelFwd) return vercelFwd;
+      const fwd = String(req.get?.('x-forwarded-for') || '').split(',')[0].trim();
+      if (fwd) return fwd;
+      const realIp = String(req.get?.('x-real-ip') || '').trim();
+      if (realIp) return realIp;
+    }
+    return req.ip || req.socket?.remoteAddress || 'unknown';
+  }
+
   const apiLimiter = createRateLimiter({
     windowMs: config.RATE_LIMIT_WINDOW_MS,
     max: config.RATE_LIMIT_API_MAX,
     disabled: config.RATE_LIMIT_DISABLED,
+    keyGenerator: ambilIpKlien,
     message: 'Terlalu banyak permintaan ke API. Coba lagi beberapa saat lagi.',
   });
 
@@ -66,6 +79,14 @@ function createApp(configOverrides = {}) {
     windowMs: config.RATE_LIMIT_WINDOW_MS,
     max: config.RATE_LIMIT_AUTH_MAX,
     disabled: config.RATE_LIMIT_DISABLED,
+    skipSuccessfulRequests: true,
+    keyGenerator: (req) => {
+      const ip = ambilIpKlien(req);
+      const email = String(
+        req.body?.email || req.body?.surel || req.body?.username || req.pengguna?.email || '',
+      ).trim().toLowerCase();
+      return email ? `${ip}:${email}` : ip;
+    },
     message: 'Terlalu banyak percobaan autentikasi. Tunggu beberapa menit sebelum mencoba lagi.',
   });
 
@@ -73,7 +94,7 @@ function createApp(configOverrides = {}) {
     windowMs: config.RATE_LIMIT_WINDOW_MS,
     max: config.RATE_LIMIT_UPLOAD_MAX,
     disabled: config.RATE_LIMIT_DISABLED,
-    keyGenerator: (req) => (req.pengguna ? `user:${req.pengguna.id}` : req.ip),
+    keyGenerator: (req) => (req.pengguna ? `user:${req.pengguna.id}` : ambilIpKlien(req)),
     message: 'Batas pemeriksaan dokumen sementara tercapai. Tunggu beberapa saat sebelum mengunggah lagi.',
   });
 

@@ -560,6 +560,16 @@ describe('Rate Limiting pada Endpoint Autentikasi', () => {
     });
     assert.equal(blocked.status, 429);
     assert.ok(blocked.headers.get('retry-after'));
+
+    // Akun lain di IP yang sama tidak ikut terblokir, dan login sukses tidak menguras kuota brute-force
+    for (let i = 0; i < 5; i += 1) {
+      const okLogin = await fetchJson(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123', peran: 'Mahasiswa' }),
+      });
+      assert.equal(okLogin.status, 200);
+    }
   });
 });
 

@@ -19,6 +19,7 @@ function createHealthRouter({ config, db, aiConfigService, paymentService }) {
       version: pkg.version || '0.7.0',
       storage: 'sqlite',
       storage_persistent: !isVercel,
+      async_upload_supported: !isVercel,
       storage_mode: isVercel ? 'ephemeral-tmp' : 'persistent-disk',
       peringatan_penyimpanan: isVercel
         ? 'Aplikasi berjalan di lingkungan serverless Vercel dengan DATA_DIR pada penyimpanan sementara (/tmp). '

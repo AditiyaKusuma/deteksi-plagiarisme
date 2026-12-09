@@ -1494,26 +1494,50 @@ describe('Upload Asinkron (/api/upload/async & /api/jobs/:id), Server-Side Pagin
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('GET /api/health melaporkan storage_persistent=true secara normal dan storage_persistent=false dengan peringatan di mode Vercel', async () => {
+  it('GET /api/health dan GET /api/subscription/me melaporkan storage_persistent & async_upload_supported sesuai mode Vercel', async () => {
     const normalHealth = await fetchJson(`${baseUrl}/api/health`);
     assert.equal(normalHealth.status, 200);
     assert.equal(normalHealth.json.storage_persistent, true);
+    assert.equal(normalHealth.json.async_upload_supported, true);
     assert.equal(normalHealth.json.storage_mode, 'persistent-disk');
     assert.equal(normalHealth.json.peringatan_penyimpanan, null);
+
+    const normalSub = await fetchJson(`${baseUrl}/api/subscription/me`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(normalSub.status, 200);
+    assert.equal(normalSub.json.async_upload_supported, true);
+    assert.equal(normalSub.json.is_vercel, false);
 
     const vercelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vercel-health-'));
     const vercelApp = createApp({
       VERCEL: '1',
       DATA_DIR: vercelDir,
       AUTH_SECRET: 'vercel-health-secret',
+      RATE_LIMIT_DISABLED: 'true',
     });
     const startedV = await startServer(vercelApp.app);
     try {
       const vh = await fetchJson(`${startedV.baseUrl}/api/health`);
       assert.equal(vh.status, 200);
       assert.equal(vh.json.storage_persistent, false);
+      assert.equal(vh.json.async_upload_supported, false);
       assert.equal(vh.json.storage_mode, 'ephemeral-tmp');
       assert.match(vh.json.peringatan_penyimpanan || '', /\/tmp|Vercel/i);
+
+      const loginV = await fetchJson(`${startedV.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123' }),
+      });
+      assert.equal(loginV.status, 200);
+
+      const subV = await fetchJson(`${startedV.baseUrl}/api/subscription/me`, {
+        headers: { Authorization: `Bearer ${loginV.json.token}` },
+      });
+      assert.equal(subV.status, 200);
+      assert.equal(subV.json.async_upload_supported, false);
+      assert.equal(subV.json.is_vercel, true);
     } finally {
       await stopServer(startedV.server);
       vercelApp.cleanup();

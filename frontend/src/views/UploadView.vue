@@ -61,6 +61,7 @@ function stopPolling() {
 const maxBytes = computed(() => maxMb.value * 1024 * 1024);
 const subscription = ref(null);
 const simpanRiwayatAktif = ref(true);
+const asyncUploadSupported = ref(true);
 const alert = ref(null);
 
 const fileInput = ref(null);
@@ -271,11 +272,27 @@ async function kirim() {
   data.append('file', file.value, file.value.name);
 
   uploading.value = true;
-  jobStage.value = 'uploading';
-  jobProgress.value = 10;
-  jobMessage.value = 'Mengunggah berkas & mengekstrak teks dokumen…';
+  jobStage.value = asyncUploadSupported.value ? 'uploading' : 'analyzing';
+  jobProgress.value = asyncUploadSupported.value ? 10 : 35;
+  jobMessage.value = asyncUploadSupported.value
+    ? 'Mengunggah berkas & mengekstrak teks dokumen…'
+    : 'Mengunggah & menganalisis dokumen (mode sinkron serverless)…';
 
   try {
+    if (!asyncUploadSupported.value) {
+      const result = await request('/api/upload', {
+        method: 'POST',
+        body: data,
+        timeout: TIMEOUT_UPLOAD,
+      });
+      if (!unmounted) {
+        jobStage.value = 'completed';
+        jobProgress.value = 100;
+        navigasiKeHasil(result);
+      }
+      return;
+    }
+
     const accepted = await request('/api/upload/async', {
       method: 'POST',
       body: data,
@@ -314,12 +331,21 @@ onMounted(async () => {
     health(),
   ]);
 
-  if (healthResult.status === 'fulfilled' && healthResult.value?.ai_config) {
-    simpanRiwayatAktif.value = healthResult.value.ai_config.simpan_riwayat !== false;
+  if (healthResult.status === 'fulfilled') {
+    const healthInfo = healthResult.value;
+    if (healthInfo?.ai_config) {
+      simpanRiwayatAktif.value = healthInfo.ai_config.simpan_riwayat !== false;
+    }
+    if (typeof healthInfo?.async_upload_supported === 'boolean') {
+      asyncUploadSupported.value = healthInfo.async_upload_supported;
+    }
   }
 
   if (subResult.status === 'fulfilled') {
     const subRes = subResult.value;
+    if (typeof subRes?.async_upload_supported === 'boolean') {
+      asyncUploadSupported.value = subRes.async_upload_supported;
+    }
     if (subRes?.subscription) {
       subscription.value = subRes.subscription;
       const mb = Number(subRes.subscription.maks_ukuran_mb);
@@ -458,6 +484,18 @@ onMounted(async () => {
         <strong>Mode tanpa penyimpanan riwayat aktif:</strong> Administrator menonaktifkan penyimpanan riwayat
         pemeriksaan. Hasil analisis akan ditampilkan sementara setelah selesai, tidak disimpan permanen di server,
         dan berkas unggahan otomatis dihapus setelah analisis selesai.
+      </p>
+    </div>
+
+    <!-- Info ringan bila berjalan di mode Serverless (Vercel) -->
+    <div
+      v-if="!asyncUploadSupported"
+      class="mb-6 flex items-start gap-3 rounded-2xl border border-sky-200 bg-sky-50/80 px-4 py-3 text-xs leading-relaxed text-sky-900"
+    >
+      <Info class="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
+      <p>
+        <strong>Mode Serverless (Vercel):</strong> Pemeriksaan berjalan secara sinkron dalam satu permintaan,
+        ukuran unggahan dibatasi lingkungan serverless (sekitar 4 MB), dan data riwayat/berkas bersifat sementara.
       </p>
     </div>
 

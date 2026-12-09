@@ -36,6 +36,8 @@ function createPaymentsRouter({
       user: publikPengguna(req.pengguna),
       plans: db.listPlans(),
       payment_config: paymentService.getPublicPaymentConfig(),
+      async_upload_supported: !config.IS_VERCEL,
+      is_vercel: Boolean(config.IS_VERCEL),
     });
   });
 

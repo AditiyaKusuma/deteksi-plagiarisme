@@ -49,6 +49,171 @@ function createPaymentService({ config, db, aiConfigService }) {
     return Boolean(config.MIDTRANS_SERVER_KEY && config.MIDTRANS_CLIENT_KEY);
   }
 
+  function hmacHex(message) {
+    return crypto.createHmac('sha256', config.AUTH_SECRET).update(String(message)).digest('hex');
+  }
+
+  function safeEqualString(a, b) {
+    const sA = String(a || '');
+    const sB = String(b || '');
+    if (!sA || !sB) return false;
+    const bufA = Buffer.from(sA, 'utf8');
+    const bufB = Buffer.from(sB, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+
+  function signMidtransOrderMeta({ orderId, userId, paketKode, nominal, durasiHari }) {
+    const canonical = [
+      'midtrans-order:v1',
+      String(orderId || '').trim(),
+      String(userId || '').trim(),
+      String(paketKode || '').trim().toLowerCase(),
+      String(Math.round(Number(nominal) || 0)),
+      String(Math.round(Number(durasiHari) || 0)),
+    ].join('|');
+    return `v1.${hmacHex(canonical)}`;
+  }
+
+  function verifyMidtransOrderMeta({ orderId, userId, paketKode, nominal, durasiHari, signature }) {
+    if (!signature || typeof signature !== 'string') return false;
+    const expected = signMidtransOrderMeta({ orderId, userId, paketKode, nominal, durasiHari });
+    return safeEqualString(signature.trim(), expected);
+  }
+
+  function createTransactionProof(tx) {
+    const payloadObj = {
+      v: 1,
+      id: tx.id,
+      user_id: tx.user_id,
+      paket_kode: tx.paket_kode,
+      paket_nama: tx.paket_nama,
+      nominal: Number(tx.nominal),
+      durasi_hari: Number(tx.durasi_hari),
+      metode: tx.metode,
+      snap_token: tx.snap_token || null,
+      payment_url: tx.payment_url || null,
+      kadaluarsa_pada: tx.kadaluarsa_pada || null,
+      created_at: tx.created_at || null,
+    };
+    const encoded = Buffer.from(JSON.stringify(payloadObj), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+    const sig = hmacHex(`tx-proof:v1:${encoded}`);
+    return `${encoded}.${sig}`;
+  }
+
+  function verifyTransactionProof(proofToken) {
+    const raw = String(proofToken || '').trim();
+    const parts = raw.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expectedSig = hmacHex(`tx-proof:v1:${parts[0]}`);
+    if (!safeEqualString(parts[1], expectedSig)) return null;
+    try {
+      const json = Buffer.from(parts[0].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+      const parsed = JSON.parse(json);
+      if (!parsed || parsed.v !== 1) return null;
+      if (!parsed.id || !parsed.user_id || !parsed.paket_kode) return null;
+      if (!Number.isFinite(Number(parsed.nominal)) || Number(parsed.nominal) <= 0) return null;
+      if (!Number.isFinite(Number(parsed.durasi_hari)) || Number(parsed.durasi_hari) <= 0) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function upsertRehydratedTransaction(txData) {
+    const existing = db.findTransactionById(txData.id);
+    if (existing) return existing;
+    try {
+      return db.createTransaction(txData);
+    } catch {
+      return db.findTransactionById(txData.id);
+    }
+  }
+
+  function rehydrateFromProof(txId, txProof, actorUser = null) {
+    if (!txProof) return null;
+    const parsed = verifyTransactionProof(txProof);
+    if (!parsed || parsed.id !== txId || parsed.metode !== 'midtrans') return null;
+
+    if (actorUser && parsed.user_id !== actorUser.id && actorUser.peran !== config.PERAN_ADMIN) {
+      throw new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.');
+    }
+
+    const owner = db.findUserById(parsed.user_id);
+    const plan = db.findPlanByKode(String(parsed.paket_kode).trim().toLowerCase());
+    if (!owner || !plan) return null;
+
+    const nowIso = new Date().toISOString();
+    const expiryHours = getEffectivePaymentSettings().expiry_hours;
+    const fallbackExpiry = new Date(Date.now() + expiryHours * 3600 * 1000).toISOString();
+
+    return upsertRehydratedTransaction({
+      id: parsed.id,
+      user_id: owner.id,
+      paket_kode: plan.kode,
+      paket_nama: String(parsed.paket_nama || plan.nama),
+      nominal: Math.round(Number(parsed.nominal)),
+      durasi_hari: Math.round(Number(parsed.durasi_hari)),
+      metode: 'midtrans',
+      status: STATUS_TX.PENDING,
+      snap_token: parsed.snap_token || null,
+      payment_url: parsed.payment_url || null,
+      kadaluarsa_pada: parsed.kadaluarsa_pada || fallbackExpiry,
+      created_at: parsed.created_at || nowIso,
+      updated_at: nowIso,
+    });
+  }
+
+  function rehydrateFromMidtransPayload(orderId, payload, actorUser = null) {
+    const ownerId = String(payload?.custom_field1 || '').trim();
+    const paketKode = String(payload?.custom_field2 || '').trim().toLowerCase();
+    const metaSig = String(payload?.custom_field3 || '').trim();
+    if (!ownerId || !paketKode || !metaSig) return null;
+
+    if (actorUser && ownerId !== actorUser.id && actorUser.peran !== config.PERAN_ADMIN) {
+      throw new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.');
+    }
+
+    const owner = db.findUserById(ownerId);
+    const plan = db.findPlanByKode(paketKode);
+    if (!owner || !plan) return null;
+
+    const gross = Math.round(Number(payload?.gross_amount));
+    if (!Number.isFinite(gross) || gross <= 0) return null;
+
+    const sigValid = verifyMidtransOrderMeta({
+      orderId,
+      userId: owner.id,
+      paketKode: plan.kode,
+      nominal: gross,
+      durasiHari: plan.durasi_hari,
+      signature: metaSig,
+    });
+    if (!sigValid) return null;
+
+    const nowIso = new Date().toISOString();
+    const expiryHours = getEffectivePaymentSettings().expiry_hours;
+    const fallbackExpiry = new Date(Date.now() + expiryHours * 3600 * 1000).toISOString();
+
+    return upsertRehydratedTransaction({
+      id: orderId,
+      user_id: owner.id,
+      paket_kode: plan.kode,
+      paket_nama: plan.nama,
+      nominal: gross,
+      durasi_hari: plan.durasi_hari,
+      metode: 'midtrans',
+      status: STATUS_TX.PENDING,
+      kadaluarsa_pada: fallbackExpiry,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+  }
+
   /**
    * Menandai otomatis transaksi berstatus 'pending' (yang belum punya bukti bayar)
    * menjadi 'expired' apabila melewati kadaluarsa_pada.
@@ -177,6 +342,15 @@ function createPaymentService({ config, db, aiConfigService }) {
         unit: 'hour',
         duration: getEffectivePaymentSettings().expiry_hours,
       },
+      custom_field1: String(user.id),
+      custom_field2: String(tx.paket_kode),
+      custom_field3: signMidtransOrderMeta({
+        orderId: tx.id,
+        userId: user.id,
+        paketKode: tx.paket_kode,
+        nominal: tx.nominal,
+        durasiHari: tx.durasi_hari,
+      }),
     };
 
     const controller = new AbortController();
@@ -298,8 +472,10 @@ function createPaymentService({ config, db, aiConfigService }) {
       }
     }
 
+    const txProof = createTransactionProof(tx);
     return {
-      transaction: tx,
+      transaction: { ...tx, tx_proof: txProof },
+      tx_proof: txProof,
       payment_config: getPublicPaymentConfig(),
     };
   }
@@ -508,7 +684,10 @@ function createPaymentService({ config, db, aiConfigService }) {
     }
 
     const orderId = String(payload.order_id || '').trim();
-    const tx = db.findTransactionById(orderId);
+    let tx = db.findTransactionById(orderId);
+    if (!tx && config.IS_VERCEL) {
+      tx = rehydrateFromMidtransPayload(orderId, payload, null);
+    }
     if (!tx) {
       throw new AppError(404, `Transaksi Midtrans "${orderId}" tidak ditemukan.`);
     }
@@ -516,22 +695,8 @@ function createPaymentService({ config, db, aiConfigService }) {
     return applyMidtransStatus(tx, payload, 'midtrans-webhook');
   }
 
-  async function syncMidtransTransaction(user, txId) {
-    const tx = db.findTransactionById(txId);
-    if (!tx) {
-      throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
-    }
-    if (tx.user_id !== user.id && user.peran !== config.PERAN_ADMIN) {
-      throw new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.');
-    }
-    if (tx.metode !== 'midtrans') {
-      throw new AppError(400, 'Sinkronisasi status otomatis hanya berlaku untuk transaksi Midtrans.');
-    }
-    if (!midtransSiap()) {
-      throw new AppError(400, 'Midtrans belum dikonfigurasi pada server.');
-    }
-
-    const url = `${config.MIDTRANS_API_URL}/v2/${encodeURIComponent(tx.id)}/status`;
+  async function fetchMidtransStatus(orderId) {
+    const url = `${config.MIDTRANS_API_URL}/v2/${encodeURIComponent(orderId)}/status`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
     try {
@@ -548,23 +713,60 @@ function createPaymentService({ config, db, aiConfigService }) {
       if (!resp.ok || !body) {
         throw new AppError(502, `Gagal memeriksa status Midtrans (HTTP ${resp.status}).`);
       }
-
-      if (String(body.status_code) === '404') {
-        return {
-          transaction: tx,
-          user: db.findUserById(tx.user_id),
-          alreadyPaid: false,
-          message: 'Pembayaran belum dipilih/diselesaikan di popup Midtrans.',
-        };
-      }
-
-      return applyMidtransStatus(tx, body, `midtrans-sync:${user.email}`);
+      return body;
     } catch (err) {
       if (err instanceof AppError) throw err;
       throw new AppError(502, 'Gagal menghubungi server Midtrans untuk memeriksa status pembayaran.');
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function syncMidtransTransaction(user, txId, { txProof = null } = {}) {
+    let tx = db.findTransactionById(txId);
+    if (!tx && config.IS_VERCEL) {
+      tx = rehydrateFromProof(txId, txProof, user);
+
+      if (!tx) {
+        if (!midtransSiap()) {
+          throw new AppError(400, 'Midtrans belum dikonfigurasi pada server.');
+        }
+        const body = await fetchMidtransStatus(txId);
+        if (String(body.status_code) === '404') {
+          throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
+        }
+        tx = rehydrateFromMidtransPayload(txId, body, user);
+        if (!tx) {
+          throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
+        }
+        return applyMidtransStatus(tx, body, `midtrans-sync:${user.email}`);
+      }
+    }
+
+    if (!tx) {
+      throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
+    }
+    if (tx.user_id !== user.id && user.peran !== config.PERAN_ADMIN) {
+      throw new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.');
+    }
+    if (tx.metode !== 'midtrans') {
+      throw new AppError(400, 'Sinkronisasi status otomatis hanya berlaku untuk transaksi Midtrans.');
+    }
+    if (!midtransSiap()) {
+      throw new AppError(400, 'Midtrans belum dikonfigurasi pada server.');
+    }
+
+    const body = await fetchMidtransStatus(tx.id);
+    if (String(body.status_code) === '404') {
+      return {
+        transaction: tx,
+        user: db.findUserById(tx.user_id),
+        alreadyPaid: false,
+        message: 'Pembayaran belum dipilih/diselesaikan di popup Midtrans.',
+      };
+    }
+
+    return applyMidtransStatus(tx, body, `midtrans-sync:${user.email}`);
   }
 
   function verifyManualTransaction(adminUser, txId, { aksi, catatan }) {
@@ -750,6 +952,10 @@ function createPaymentService({ config, db, aiConfigService }) {
   return {
     STATUS_TX,
     midtransSiap,
+    signMidtransOrderMeta,
+    verifyMidtransOrderMeta,
+    createTransactionProof,
+    verifyTransactionProof,
     expireOverdueTransactions,
     isUserPremium,
     getEffectivePaymentSettings,

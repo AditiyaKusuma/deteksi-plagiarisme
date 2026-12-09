@@ -82,11 +82,17 @@ function createTokenService(config) {
 
   function buatTokenSesi(user) {
     const sekarang = Math.max(Date.now(), Number(user.token_valid_after) || 0);
+    const akhirPremium = user.premium_berakhir ? new Date(user.premium_berakhir) : null;
+    const isPremiumAktif = user.paket === 'Premium'
+      && Boolean(akhirPremium && !Number.isNaN(akhirPremium.getTime()) && akhirPremium.getTime() > Date.now());
     const payload = {
       sub: user.id,
       nama: user.nama,
       email: user.email,
       peran: user.peran,
+      ...(isPremiumAktif
+        ? { paket: 'Premium', premium_berakhir: user.premium_berakhir }
+        : {}),
       iat: sekarang,
       exp: sekarang + config.AUTH_TTL_MS,
     };

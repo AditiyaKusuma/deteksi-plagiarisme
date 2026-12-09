@@ -279,4 +279,4 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
   return router;
 }
 
-module.exports = { createAuthRouter, publikPengguna };
+module.exports = { createAuthRouter, publikPengguna, setSessionCookie };

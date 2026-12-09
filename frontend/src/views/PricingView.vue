@@ -48,7 +48,73 @@ const plans = ref([]);
 const paymentConfig = ref(null);
 const subscription = ref(null);
 const transactions = ref([]);
+const isVercel = ref(false);
+const currentUserId = ref('');
 const pageAlert = ref(null);
+
+function txCacheKey(userId) {
+  return `ipplVercelMidtransTx:${String(userId || 'anon')}`;
+}
+
+function readCachedMidtransTx(userId) {
+  if (!userId) return [];
+  try {
+    const raw = window.sessionStorage.getItem(txCacheKey(userId));
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((item) => item && item.id) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedMidtransTx(userId, items) {
+  if (!userId) return;
+  try {
+    window.sessionStorage.setItem(txCacheKey(userId), JSON.stringify(items.slice(0, 10)));
+  } catch {
+    /* abaikan jika sessionStorage tidak tersedia */
+  }
+}
+
+function rememberMidtransTx(userId, tx, txProof = null) {
+  if (!userId || !tx || !tx.id) return;
+  const list = readCachedMidtransTx(userId);
+  const existing = list.find((item) => item.id === tx.id);
+  const merged = {
+    ...(existing || {}),
+    ...tx,
+    tx_proof: txProof || tx.tx_proof || existing?.tx_proof || null,
+  };
+  const next = [merged, ...list.filter((item) => item.id !== tx.id)];
+  writeCachedMidtransTx(userId, next);
+}
+
+function findProofForTx(tx) {
+  if (!tx?.id) return null;
+  if (tx.tx_proof) return tx.tx_proof;
+  const cached = readCachedMidtransTx(currentUserId.value).find((item) => item.id === tx.id);
+  return cached?.tx_proof || null;
+}
+
+function mergeServerAndCachedTransactions(serverList, userId, vercelMode) {
+  const cached = readCachedMidtransTx(userId);
+  const proofById = new Map(cached.map((item) => [item.id, item.tx_proof || null]));
+  const result = (Array.isArray(serverList) ? serverList : []).map((tx) => ({
+    ...tx,
+    tx_proof: tx.tx_proof || proofById.get(tx.id) || null,
+  }));
+
+  if (!vercelMode || !cached.length) return result;
+
+  const existingIds = new Set(result.map((tx) => tx.id));
+  cached.forEach((item) => {
+    if (!existingIds.has(item.id)) {
+      result.push(item);
+    }
+  });
+  result.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return result;
+}
 
 // Modal checkout & instruksi
 const checkoutOpen = ref(false);
@@ -99,7 +165,13 @@ async function loadData() {
       subscription.value = subRes?.subscription || null;
       plans.value = subRes?.plans || [];
       paymentConfig.value = subRes?.payment_config || null;
-      transactions.value = histRes?.data || [];
+      isVercel.value = Boolean(subRes?.is_vercel);
+      if (subRes?.user?.id) currentUserId.value = subRes.user.id;
+      transactions.value = mergeServerAndCachedTransactions(
+        histRes?.data || [],
+        currentUserId.value,
+        isVercel.value,
+      );
       if (subRes?.user) syncSessionUser(subRes.user);
     } else {
       const planRes = await fetchPlans();
@@ -244,7 +316,11 @@ async function submitCheckout() {
       paket_kode: selectedPlan.value.kode,
       metode: selectedMethod.value,
     });
-    activeTx.value = res?.transaction || null;
+    const txProof = res?.tx_proof || res?.transaction?.tx_proof || null;
+    activeTx.value = res?.transaction ? { ...res.transaction, tx_proof: txProof } : null;
+    if (activeTx.value?.metode === 'midtrans') {
+      rememberMidtransTx(currentUserId.value || activeTx.value.user_id, activeTx.value, txProof);
+    }
     if (res?.payment_config) paymentConfig.value = res.payment_config;
     await loadData();
 
@@ -309,10 +385,14 @@ async function handleSyncMidtrans(tx) {
   modalAlert.value = null;
 
   try {
-    const res = await syncPaymentStatus(tx.id);
+    const txProof = findProofForTx(tx);
+    const res = await syncPaymentStatus(tx.id, txProof);
     if (res?.user) syncSessionUser(res.user);
     if (res?.transaction) {
-      if (activeTx.value?.id === tx.id) activeTx.value = res.transaction;
+      rememberMidtransTx(currentUserId.value || res.transaction.user_id, res.transaction, txProof);
+      if (activeTx.value?.id === tx.id) {
+        activeTx.value = { ...res.transaction, tx_proof: txProof };
+      }
     }
     const isPaid = res?.transaction?.status === 'paid';
     const alertObj = {

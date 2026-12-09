@@ -1678,6 +1678,223 @@ describe('Upload Asinkron (/api/upload/async & /api/jobs/:id), Server-Side Pagin
     }
   });
 
+  it('Mode Vercel multi-instance: sinkronisasi Midtrans, webhook, proteksi IDOR, dan status Premium lintas-instance', async () => {
+    const serverKey = 'SB-Mid-server-VERCEL-MULTI';
+    const clientKey = 'SB-Mid-client-VERCEL-MULTI';
+    const sharedSecret = 'shared-vercel-midtrans-secret';
+    const orders = new Map();
+
+    const mockMidtrans = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        if (req.method === 'POST' && req.url === '/snap/v1/transactions') {
+          const body = JSON.parse(raw || '{}');
+          const orderId = body.transaction_details.order_id;
+          orders.set(orderId, {
+            order_id: orderId,
+            gross_amount: `${Number(body.transaction_details.gross_amount).toFixed(2)}`,
+            custom_field1: body.custom_field1,
+            custom_field2: body.custom_field2,
+            custom_field3: body.custom_field3,
+            status_mode: 'settlement',
+          });
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            token: `snap-${orderId}`,
+            redirect_url: `https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-${orderId}`,
+          }));
+          return;
+        }
+        const mStatus = req.url.match(/^\/v2\/([^/]+)\/status$/);
+        if (req.method === 'GET' && mStatus) {
+          const orderId = decodeURIComponent(mStatus[1]);
+          const rec = orders.get(orderId);
+          if (!rec || rec.status_mode === '404') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status_code: '404', status_message: "Transaction doesn't exist." }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            status_code: '200',
+            order_id: rec.order_id,
+            gross_amount: rec.gross_amount,
+            transaction_status: rec.status_mode,
+            payment_type: 'qris',
+            transaction_id: `tx-mid-${rec.order_id}`,
+            custom_field1: rec.custom_field1,
+            custom_field2: rec.custom_field2,
+            custom_field3: rec.custom_field3,
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const mockSrv = await new Promise((resolve) => {
+      mockMidtrans.listen(0, '127.0.0.1', () => {
+        const { port } = mockMidtrans.address();
+        resolve({ server: mockMidtrans, baseUrl: `http://127.0.0.1:${port}` });
+      });
+    });
+
+    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vpay-a-'));
+    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vpay-b-'));
+    const dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vpay-c-'));
+    const baseOverrides = {
+      VERCEL: '1',
+      AUTH_SECRET: sharedSecret,
+      MIDTRANS_SERVER_KEY: serverKey,
+      MIDTRANS_CLIENT_KEY: clientKey,
+      MIDTRANS_SNAP_URL: mockSrv.baseUrl,
+      MIDTRANS_API_URL: mockSrv.baseUrl,
+      RATE_LIMIT_DISABLED: 'true',
+    };
+    const appA = createApp({ ...baseOverrides, DATA_DIR: dirA });
+    const appB = createApp({ ...baseOverrides, DATA_DIR: dirB });
+    const appC = createApp({ ...baseOverrides, DATA_DIR: dirC });
+    const srvA = await startServer(appA.app);
+    const srvB = await startServer(appB.app);
+    const srvC = await startServer(appC.app);
+
+    try {
+      // Login akun demo Mahasiswa (ID deterministik USR-DEMO0001 di semua instance)
+      const login1 = await fetchJson(`${srvA.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123', peran: 'Mahasiswa' }),
+      });
+      assert.equal(login1.status, 200);
+      const token1 = login1.json.token;
+
+      // Daftarkan akun mahasiswa lain di Instance B untuk menguji proteksi IDOR lintas-instance
+      const reg2 = await fetchJson(`${srvB.baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nama: 'Mahasiswa Lain',
+          nim: '11241088',
+          email: 'lain.vercel@example.com',
+          password: 'password123',
+        }),
+      });
+      assert.equal(reg2.status, 201);
+      const login2 = await fetchJson(`${srvB.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'lain.vercel@example.com', password: 'password123', peran: 'Mahasiswa' }),
+      });
+      assert.equal(login2.status, 200);
+      const token2 = login2.json.token;
+
+      // 1) Checkout di Instance A -> pastikan custom_field1..3 dikirim ke Midtrans & tx_proof dikembalikan
+      const co1 = await fetchJson(`${srvA.baseUrl}/api/payments/checkout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paket_kode: 'premium_bulanan', metode: 'midtrans' }),
+      });
+      assert.equal(co1.status, 201);
+      const orderId1 = co1.json.transaction.id;
+      const txProof1 = co1.json.tx_proof;
+      assert.ok(txProof1 && txProof1.includes('.'));
+      const savedMock = orders.get(orderId1);
+      assert.equal(savedMock.custom_field1, login1.json.user.id);
+      assert.equal(savedMock.custom_field2, 'premium_bulanan');
+      assert.ok(savedMock.custom_field3.startsWith('v1.'));
+
+      // 2) Proteksi IDOR di Instance B: user lain tidak boleh menyinkronkan transaksi milik user 1
+      const idorSync = await fetchJson(`${srvB.baseUrl}/api/payments/${orderId1}/sync`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token2}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(idorSync.status, 403);
+
+      // 3) Skenario Midtrans 404 (belum pilih metode di popup) pada Instance B DENGAN tx_proof -> 200 pending
+      savedMock.status_mode = '404';
+      const syncPendingB = await fetchJson(`${srvB.baseUrl}/api/payments/${orderId1}/sync`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tx_proof: txProof1 }),
+      });
+      assert.equal(syncPendingB.status, 200);
+      assert.equal(syncPendingB.json.transaction.status, 'pending');
+      assert.match(syncPendingB.json.message, /belum dipilih/i);
+
+      // 4) Skenario settlement pada Instance C (DB C benar-benar kosong untuk orderId1) TANPA tx_proof!
+      savedMock.status_mode = 'settlement';
+      const syncPaidRaw = await fetch(`${srvC.baseUrl}/api/payments/${orderId1}/sync`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(syncPaidRaw.status, 200);
+      const syncPaidJson = await syncPaidRaw.json();
+      assert.equal(syncPaidJson.transaction.status, 'paid');
+      assert.equal(syncPaidJson.subscription.is_premium, true);
+
+      // Pastikan Set-Cookie membawa sesi baru dengan klaim Premium yang bertahan di Instance A/B
+      const setCookieHeader = syncPaidRaw.headers.get('set-cookie') || '';
+      const mCookie = setCookieHeader.match(/ippl_session=([^;]+)/);
+      assert.ok(mCookie && mCookie[1], 'Set-Cookie ippl_session wajib diperbarui setelah lunas');
+
+      // 5) Panggil GET /api/subscription/me di Instance A (yang sebelumnya belum tahu akun sudah Premium!)
+      const subOnA = await fetchJson(`${srvA.baseUrl}/api/subscription/me`, {
+        headers: { Cookie: `ippl_session=${mCookie[1]}` },
+      });
+      assert.equal(subOnA.status, 200);
+      assert.equal(subOnA.json.subscription.is_premium, true);
+      assert.equal(subOnA.json.subscription.paket, 'Premium');
+
+      // 6) Uji Webhook Midtrans di Instance B untuk order baru yang dibuat di Instance A (akun demo)
+      const co2 = await fetchJson(`${srvA.baseUrl}/api/payments/checkout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token1}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paket_kode: 'premium_semester', metode: 'midtrans' }),
+      });
+      assert.equal(co2.status, 201);
+      const orderId2 = co2.json.transaction.id;
+      const rec2 = orders.get(orderId2);
+      const sig2 = crypto
+        .createHash('sha512')
+        .update(`${orderId2}200${rec2.gross_amount}${serverKey}`)
+        .digest('hex');
+
+      const whB = await fetchJson(`${srvB.baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          order_id: orderId2,
+          status_code: '200',
+          gross_amount: rec2.gross_amount,
+          transaction_status: 'settlement',
+          payment_type: 'bank_transfer',
+          transaction_id: `wh-${orderId2}`,
+          custom_field1: rec2.custom_field1,
+          custom_field2: rec2.custom_field2,
+          custom_field3: rec2.custom_field3,
+          signature_key: sig2,
+        }),
+      });
+      assert.equal(whB.status, 200);
+      assert.equal(whB.json.transaction_status, 'paid');
+    } finally {
+      await stopServer(srvA.server);
+      await stopServer(srvB.server);
+      await stopServer(srvC.server);
+      await stopServer(mockSrv.server);
+      appA.cleanup();
+      appB.cleanup();
+      appC.cleanup();
+      fs.rmSync(dirA, { recursive: true, force: true });
+      fs.rmSync(dirB, { recursive: true, force: true });
+      fs.rmSync(dirC, { recursive: true, force: true });
+    }
+  });
+
   it('POST /api/upload/async (dan ?async=true) mengembalikan 202, polling /api/jobs/:id hingga completed, serta memproteksi IDOR', async () => {
     const pdf = buatPdfMinimal(
       'Proposal penelitian tugas akhir tentang arsitektur unggah dokumen asinkron berbasis job queue dan SQLite.',

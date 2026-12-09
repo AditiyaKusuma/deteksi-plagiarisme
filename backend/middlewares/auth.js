@@ -33,7 +33,7 @@ function createAuthMiddleware({ config, db, tokenService }) {
       return next(new AppError(401, 'Sesi sudah berakhir (logout). Silakan masuk kembali.'));
     }
 
-    const pengguna = db.findUserById(payload.sub);
+    let pengguna = db.findUserById(payload.sub);
     if (!pengguna) {
       return next(new AppError(401, 'Akses ditolak: akun pemilik token tidak ditemukan.'));
     }
@@ -42,6 +42,28 @@ function createAuthMiddleware({ config, db, tokenService }) {
     }
     if (pengguna.token_valid_after && Number(payload.iat) < Number(pengguna.token_valid_after)) {
       return next(new AppError(401, 'Sesi sudah tidak berlaku karena perubahan keamanan akun. Silakan masuk kembali.'));
+    }
+
+    // Di Vercel Serverless (/tmp SQLite terpisah antar-instance), pulihkan status Premium
+    // dari klaim token sesi yang telah ditandatangani server (AUTH_SECRET).
+    if (
+      config.IS_VERCEL
+      && payload.paket === config.PAKET_PREMIUM
+      && payload.premium_berakhir
+    ) {
+      const akhirToken = new Date(payload.premium_berakhir);
+      const akhirLokal = pengguna.premium_berakhir ? new Date(pengguna.premium_berakhir) : null;
+      const lokalMs = akhirLokal && !Number.isNaN(akhirLokal.getTime()) ? akhirLokal.getTime() : 0;
+      if (
+        !Number.isNaN(akhirToken.getTime())
+        && akhirToken.getTime() > Date.now()
+        && (pengguna.paket !== config.PAKET_PREMIUM || akhirToken.getTime() > lokalMs)
+      ) {
+        pengguna = db.updateUserSubscription(pengguna.id, {
+          paket: config.PAKET_PREMIUM,
+          premium_berakhir: akhirToken.toISOString(),
+        }) || pengguna;
+      }
     }
 
     req.pengguna = pengguna;

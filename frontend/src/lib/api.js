@@ -381,11 +381,15 @@ export function uploadPaymentProof(id, formData) {
   });
 }
 
-export function syncPaymentStatus(id) {
-  return request(`/api/payments/${encodeURIComponent(id)}/sync`, {
+export function syncPaymentStatus(id, txProof = null) {
+  const options = {
     method: 'POST',
     timeout: 25000,
-  });
+  };
+  if (txProof) {
+    options.body = { tx_proof: txProof };
+  }
+  return request(`/api/payments/${encodeURIComponent(id)}/sync`, options);
 }
 
 export function cancelPayment(id) {

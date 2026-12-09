@@ -5,11 +5,12 @@ const fs = require('fs');
 const path = require('path');
 const { AppError } = require('../utils/errors');
 const { ambilField, hapusBerkas } = require('../utils/helpers');
-const { publikPengguna } = require('./auth');
+const { publikPengguna, setSessionCookie } = require('./auth');
 
 function createPaymentsRouter({
   config,
   db,
+  tokenService,
   authMiddleware,
   uploadMiddleware,
   paymentService,
@@ -62,6 +63,7 @@ function createPaymentsRouter({
           ? 'Transaksi Midtrans berhasil dibuat. Lanjutkan pembayaran pada jendela Midtrans.'
           : 'Invoice Transfer Manual berhasil dibuat. Silakan transfer dan unggah bukti pembayaran.',
         transaction: result.transaction,
+        tx_proof: result.tx_proof || null,
         payment_config: result.payment_config,
       });
     } catch (err) {
@@ -169,10 +171,23 @@ function createPaymentsRouter({
   router.post('/payments/:id/sync', wajibLogin, async (req, res, next) => {
     try {
       const id = String(req.params.id || '').trim();
-      const result = await paymentService.syncMidtransTransaction(req.pengguna, id);
+      const txProof = ambilField(req.body || {}, 'tx_proof', 'txProof') || null;
+      const result = await paymentService.syncMidtransTransaction(req.pengguna, id, { txProof });
       const subscription = result.user
         ? paymentService.getSubscriptionStatus(result.user)
         : null;
+
+      // Perbarui cookie sesi bertanda tangan bila pembayaran lunas agar status Premium
+      // ikut terbawa lintas-instance di Vercel Serverless.
+      if (
+        result.transaction.status === 'paid'
+        && result.user
+        && result.user.id === req.pengguna.id
+        && tokenService
+      ) {
+        const refreshed = tokenService.buatTokenSesi(result.user);
+        setSessionCookie(req, res, refreshed.token, config.AUTH_TTL_MS);
+      }
 
       res.json({
         status: 'success',

@@ -851,6 +851,43 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     });
     assert.equal(resIdem.alreadyPaid, true);
     assert.equal(resIdem.user.premium_berakhir, resPaid.user.premium_berakhir);
+
+    // Verifikasi HMAC metadata Midtrans & tx_proof (valid vs tampered)
+    const metaSig = paymentSvc.signMidtransOrderMeta({
+      orderId: tx.id,
+      userId: mhsUser.id,
+      paketKode: 'premium_bulanan',
+      nominal: 25000,
+      durasiHari: 30,
+    });
+    assert.equal(
+      paymentSvc.verifyMidtransOrderMeta({
+        orderId: tx.id,
+        userId: mhsUser.id,
+        paketKode: 'premium_bulanan',
+        nominal: 25000,
+        durasiHari: 30,
+        signature: metaSig,
+      }),
+      true,
+    );
+    assert.equal(
+      paymentSvc.verifyMidtransOrderMeta({
+        orderId: tx.id,
+        userId: 'USR-LAIN',
+        paketKode: 'premium_bulanan',
+        nominal: 25000,
+        durasiHari: 30,
+        signature: metaSig,
+      }),
+      false,
+    );
+
+    const proof = paymentSvc.createTransactionProof(tx);
+    const parsedProof = paymentSvc.verifyTransactionProof(proof);
+    assert.equal(parsedProof.id, tx.id);
+    assert.equal(parsedProof.user_id, mhsUser.id);
+    assert.equal(paymentSvc.verifyTransactionProof(`${proof}tampered`), null);
   });
 
   it('WB-06.4: adminUpdateUserSubscription & getSubscriptionStatus (Gratis, kuota habis, Premium, Admin)', () => {

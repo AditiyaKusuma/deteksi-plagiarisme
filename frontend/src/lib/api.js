@@ -176,9 +176,29 @@ export async function request(path, options = {}) {
         window.dispatchEvent(new CustomEvent('ippl:unauthorized'));
       }
 
+      const jsonMsg = data && (
+        (typeof data.message === 'string' && data.message.trim())
+        || (typeof data.error === 'string' && data.error.trim())
+        || (data.error && typeof data.error === 'object'
+          && typeof data.error.message === 'string' && data.error.message.trim())
+      );
+
+      let fallbackMsg;
+      if (response.status === 413) {
+        fallbackMsg = 'Ukuran berkas melebihi batas unggahan server (maksimal sekitar 4 MB pada lingkungan serverless Vercel). Kompres berkas lalu coba lagi.';
+      } else if (response.status === 504) {
+        fallbackMsg = 'Proses analisis melebihi batas waktu eksekusi server (HTTP 504). Coba lagi dengan dokumen yang lebih ringkas.';
+      } else {
+        const plainSnippet = !data && text && !/^\s*<!doctype|^\s*<html/i.test(text)
+          ? text.trim().slice(0, 200)
+          : '';
+        fallbackMsg = plainSnippet
+          ? `Server membalas HTTP ${response.status}: ${plainSnippet}`
+          : `Server membalas HTTP ${response.status} tanpa keterangan.`;
+      }
+
       throw makeError(
-        (data && (data.message || data.error)) ||
-          `Server membalas HTTP ${response.status} tanpa keterangan.`,
+        jsonMsg || fallbackMsg,
         {
           status: response.status,
           detail: (data && data.detail) || null,

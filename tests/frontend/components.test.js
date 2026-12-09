@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import SimilarityBadge from '@/components/SimilarityBadge.vue';
 import ResultView from '@/views/ResultView.vue';
+import { request } from '@/lib/api';
 
 function makeJsonResponse(body, status = 200) {
   return {
@@ -179,5 +180,34 @@ describe('ResultView.vue', () => {
     // 4) Pastikan tidak ada elemen <img> yang benar-benar disuntikkan ke DOM (XSS-safe!)
     expect(previewEl.find('img').exists()).toBe(false);
     expect(window.__xss).toBeUndefined();
+  });
+});
+
+describe('api.js Vercel error handling', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('extracts nested Vercel JSON error messages and translates HTTP 413/504 clearly', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      makeJsonResponse({ error: { code: '500', message: 'A server error has occurred' } }, 500),
+    );
+    await expect(request('/api/upload', { method: 'POST' })).rejects.toThrow(
+      'A server error has occurred',
+    );
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: false,
+      status: 413,
+      text: async () => 'Request Entity Too Large',
+    });
+    await expect(request('/api/upload', { method: 'POST' })).rejects.toThrow(/4 MB/i);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: false,
+      status: 504,
+      text: async () => 'FUNCTION_INVOCATION_TIMEOUT',
+    });
+    await expect(request('/api/upload', { method: 'POST' })).rejects.toThrow(/504/);
   });
 });

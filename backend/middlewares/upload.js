@@ -1,13 +1,23 @@
 'use strict';
 
+const fs = require('fs');
 const multer = require('multer');
 const path = require('path');
 const crypto = require('crypto');
 const { AppError } = require('../utils/errors');
 
+function pastikanDirektori(dirPath, cb) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    cb(null, dirPath);
+  } catch (err) {
+    cb(err);
+  }
+}
+
 function createUploadMiddleware(config) {
   const penyimpanan = multer.diskStorage({
-    destination: (req, file, cb) => cb(null, config.UPLOAD_DIR),
+    destination: (req, file, cb) => pastikanDirektori(config.UPLOAD_DIR, cb),
     filename: (req, file, cb) => {
       const ekstensi = path.extname(file.originalname).toLowerCase();
       cb(null, `dokumen-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ekstensi}`);
@@ -36,7 +46,7 @@ function createUploadMiddleware(config) {
   }
 
   const penyimpananBukti = multer.diskStorage({
-    destination: (req, file, cb) => cb(null, config.PROOF_DIR),
+    destination: (req, file, cb) => pastikanDirektori(config.PROOF_DIR, cb),
     filename: (req, file, cb) => {
       const ekstensi = path.extname(file.originalname).toLowerCase();
       cb(null, `bukti-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ekstensi}`);

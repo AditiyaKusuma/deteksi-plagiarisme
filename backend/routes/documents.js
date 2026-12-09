@@ -315,6 +315,12 @@ function createDocumentsRouter({
   }
 
   async function tanganiUnggahAsync(req, res, next) {
+    // Di lingkungan serverless (Vercel), proses background pasca-respons (setImmediate)
+    // akan dibekukan setelah 202 dikirim. Otomatis jalankan secara sinkron agar tidak gagal.
+    if (config.IS_VERCEL) {
+      return tanganiUnggahSinkron(req, res, next);
+    }
+
     const berkas = (req.files && req.files[0]) || null;
 
     try {
@@ -374,12 +380,7 @@ function createDocumentsRouter({
     }
   }
 
-  async function tanganiUnggah(req, res, next) {
-    const modeAsync = String(req.query?.async || req.body?.async || '').trim().toLowerCase() === 'true';
-    if (modeAsync) {
-      return tanganiUnggahAsync(req, res, next);
-    }
-
+  async function tanganiUnggahSinkron(req, res, next) {
     const berkas = (req.files && req.files[0]) || null;
 
     try {
@@ -390,6 +391,16 @@ function createDocumentsRouter({
       await hapusBerkas(berkas);
       return next(err);
     }
+  }
+
+  async function tanganiUnggah(req, res, next) {
+    const modeAsync = !config.IS_VERCEL
+      && String(req.query?.async || req.body?.async || '').trim().toLowerCase() === 'true';
+    if (modeAsync) {
+      return tanganiUnggahAsync(req, res, next);
+    }
+
+    return tanganiUnggahSinkron(req, res, next);
   }
 
   /* ------------------------- POST /api/upload ------------------------------ */

@@ -151,7 +151,8 @@ function loadConfig(overrides = {}) {
     .trim().replace(/\/+$/, '');
   const LLM_MODEL_NAME  = String(env.LLM_MODEL_NAME || env.LLM_MODEL || 'gpt-4o-mini').trim();
   const LLM_PROVIDER    = String(env.LLM_PROVIDER || 'auto').trim().toLowerCase();
-  const LLM_TIMEOUT_MS  = Math.min(Math.max(Number(env.LLM_TIMEOUT_MS) || 60000, 1000), 120000);
+  const defaultLlmTimeoutMs = IS_VERCEL ? 45000 : 60000;
+  const LLM_TIMEOUT_MS  = Math.min(Math.max(Number(env.LLM_TIMEOUT_MS) || defaultLlmTimeoutMs, 1000), 120000);
   const LLM_MAX_KATA    = Math.min(Math.max(Number(env.LLM_MAX_KATA) || 8000, 200), 8000);
   const LLM_TEMPERATURE = Number.isFinite(Number(env.LLM_TEMPERATURE))
     ? Number(env.LLM_TEMPERATURE) : 0.2;

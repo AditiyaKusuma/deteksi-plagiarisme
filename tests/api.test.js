@@ -1608,6 +1608,76 @@ describe('Upload Asinkron (/api/upload/async & /api/jobs/:id), Server-Side Pagin
     }
   });
 
+  it('Mode Vercel: POST /api/upload/async otomatis berjalan sinkron (201) dan ekstraksi PDF tetap sukses tanpa @napi-rs/canvas', async () => {
+    const { execFileSync } = require('child_process');
+    const dirV = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-vercel-sync-'));
+    const appV = createApp({
+      VERCEL: '1',
+      DATA_DIR: dirV,
+      AUTH_SECRET: 'vercel-sync-secret',
+      LLM_FALLBACK_SIMULASI: 'true',
+      RATE_LIMIT_DISABLED: 'true',
+    });
+    const srvV = await startServer(appV.app);
+    try {
+      const loginV = await fetchJson(`${srvV.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123', peran: 'Mahasiswa' }),
+      });
+      assert.equal(loginV.status, 200);
+
+      // Simulasikan /tmp uploads terhapus di antara cold/warm invocation
+      fs.rmSync(appV.config.UPLOAD_DIR, { recursive: true, force: true });
+
+      const pdf = buatPdfMinimal(
+        'Proposal penelitian tugas akhir tentang evaluasi deteksi plagiarisme pada lingkungan serverless Vercel.',
+      );
+      const form = new FormData();
+      form.append('judul', 'Analisis Serverless Sinkron Pada Vercel');
+      form.append('jenis_dokumen', 'proposal');
+      form.append('file', new Blob([pdf], { type: 'application/pdf' }), 'vercel-sync.pdf');
+
+      const res = await fetchJson(`${srvV.baseUrl}/api/upload/async`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${loginV.json.token}` },
+        body: form,
+      });
+      assert.equal(res.status, 201);
+      assert.ok(res.json.id && res.json.id.startsWith('PLG-'));
+      assert.equal(res.json.status, 'success');
+
+      // Uji ekstraksi PDF di proses terpisah saat @napi-rs/canvas tidak tersedia (simulasi serverless)
+      const pdfFile = path.join(dirV, 'no-canvas.pdf');
+      fs.writeFileSync(pdfFile, pdf);
+      const script = `
+        const Module = require('module');
+        const origLoad = Module._load;
+        Module._load = function (req, parent, isMain) {
+          if (req === '@napi-rs/canvas') throw new Error('canvas unavailable');
+          return origLoad.apply(this, arguments);
+        };
+        const { createExtractorService } = require('./backend/services/extractor');
+        const { loadConfig } = require('./backend/config');
+        const ex = createExtractorService(loadConfig({ VERCEL: '1' }));
+        ex.ekstraksiTeksDokumen(${JSON.stringify(pdfFile)}, 'application/pdf', 'no-canvas.pdf')
+          .then((r) => { console.log(JSON.stringify({ ok: true, kata: r.kata })); })
+          .catch((e) => { console.error(e); process.exit(1); });
+      `;
+      const out = execFileSync(process.execPath, ['-e', script], {
+        cwd: path.resolve(__dirname, '..'),
+        encoding: 'utf8',
+      });
+      const parsed = JSON.parse(out.trim().split(/\r?\n/).pop());
+      assert.equal(parsed.ok, true);
+      assert.ok(parsed.kata >= 10);
+    } finally {
+      await stopServer(srvV.server);
+      appV.cleanup();
+      fs.rmSync(dirV, { recursive: true, force: true });
+    }
+  });
+
   it('POST /api/upload/async (dan ?async=true) mengembalikan 202, polling /api/jobs/:id hingga completed, serta memproteksi IDOR', async () => {
     const pdf = buatPdfMinimal(
       'Proposal penelitian tugas akhir tentang arsitektur unggah dokumen asinkron berbasis job queue dan SQLite.',

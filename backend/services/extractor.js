@@ -2,12 +2,172 @@
 
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const { AppError } = require('../utils/errors');
 
 let cachedPdfParse = null;
+let cachedPdfWorkerPromise = null;
 let cachedMammoth = null;
 
-function loadPdfParse() {
+/**
+ * Polyfill minimal DOMMatrix / ImageData / Path2D untuk ekstraksi teks PDF
+ * di lingkungan serverless (mis. Vercel) saat dependensi native @napi-rs/canvas
+ * tidak tersedia atau tidak ikut ter-trace oleh bundler.
+ */
+function ensurePdfRuntimePolyfills() {
+  if (typeof globalThis.DOMMatrix === 'undefined') {
+    globalThis.DOMMatrix = class DOMMatrixPolyfill {
+      constructor(init) {
+        this.a = 1;
+        this.b = 0;
+        this.c = 0;
+        this.d = 1;
+        this.e = 0;
+        this.f = 0;
+        if (Array.isArray(init) && init.length >= 6) {
+          [this.a, this.b, this.c, this.d, this.e, this.f] = init.map(Number);
+        } else if (init && typeof init === 'object') {
+          if (typeof init.a === 'number') this.a = init.a;
+          if (typeof init.b === 'number') this.b = init.b;
+          if (typeof init.c === 'number') this.c = init.c;
+          if (typeof init.d === 'number') this.d = init.d;
+          if (typeof init.e === 'number') this.e = init.e;
+          if (typeof init.f === 'number') this.f = init.f;
+        }
+      }
+
+      multiplySelf(other) {
+        if (!other) return this;
+        const a = this.a * other.a + this.c * other.b;
+        const b = this.b * other.a + this.d * other.b;
+        const c = this.a * other.c + this.c * other.d;
+        const d = this.b * other.c + this.d * other.d;
+        const e = this.a * other.e + this.c * other.f + this.e;
+        const f = this.b * other.e + this.d * other.f + this.f;
+        this.a = a;
+        this.b = b;
+        this.c = c;
+        this.d = d;
+        this.e = e;
+        this.f = f;
+        return this;
+      }
+
+      preMultiplySelf(other) {
+        if (!other) return this;
+        const a = other.a * this.a + other.c * this.b;
+        const b = other.b * this.a + other.d * this.b;
+        const c = other.a * this.c + other.c * this.d;
+        const d = other.b * this.c + other.d * this.d;
+        const e = other.a * this.e + other.c * this.f + other.e;
+        const f = other.b * this.e + other.d * this.f + other.f;
+        this.a = a;
+        this.b = b;
+        this.c = c;
+        this.d = d;
+        this.e = e;
+        this.f = f;
+        return this;
+      }
+
+      translate(tx = 0, ty = 0) {
+        const next = new globalThis.DOMMatrix([this.a, this.b, this.c, this.d, this.e, this.f]);
+        next.e += next.a * tx + next.c * ty;
+        next.f += next.b * tx + next.d * ty;
+        return next;
+      }
+
+      scale(sx = 1, sy = sx) {
+        const next = new globalThis.DOMMatrix([this.a, this.b, this.c, this.d, this.e, this.f]);
+        next.a *= sx;
+        next.b *= sx;
+        next.c *= sy;
+        next.d *= sy;
+        return next;
+      }
+
+      invertSelf() {
+        const det = this.a * this.d - this.b * this.c;
+        if (!det) return this;
+        const a = this.d / det;
+        const b = -this.b / det;
+        const c = -this.c / det;
+        const d = this.a / det;
+        const e = (this.c * this.f - this.d * this.e) / det;
+        const f = (this.b * this.e - this.a * this.f) / det;
+        this.a = a;
+        this.b = b;
+        this.c = c;
+        this.d = d;
+        this.e = e;
+        this.f = f;
+        return this;
+      }
+    };
+  }
+
+  if (typeof globalThis.ImageData === 'undefined') {
+    globalThis.ImageData = class ImageDataPolyfill {
+      constructor(width, height) {
+        this.width = Number(width) || 0;
+        this.height = Number(height) || 0;
+        this.data = new Uint8ClampedArray(this.width * this.height * 4);
+      }
+    };
+  }
+
+  if (typeof globalThis.Path2D === 'undefined') {
+    globalThis.Path2D = class Path2DPolyfill {
+      addPath() {}
+      rect() {}
+    };
+  }
+}
+
+/**
+ * Pra-muat worker pdf.js ke globalThis.pdfjsWorker memakai specifier statis agar
+ * bundler serverless (Vercel NFT) selalu menyertakan berkas worker dan pdf-parse
+ * tidak gagal melakukan dynamic import('./pdf.worker.mjs') di runtime.
+ */
+async function ensurePdfWorkerLoaded() {
+  if (globalThis.pdfjsWorker && globalThis.pdfjsWorker.WorkerMessageHandler) {
+    return globalThis.pdfjsWorker;
+  }
+  if (!cachedPdfWorkerPromise) {
+    cachedPdfWorkerPromise = (async () => {
+      try {
+        const workerMod = await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
+        if (workerMod && workerMod.WorkerMessageHandler) {
+          globalThis.pdfjsWorker = workerMod;
+          return workerMod;
+        }
+      } catch {
+        /* fallback ke worker bawaan di paket pdf-parse */
+      }
+
+      try {
+        const pdfParseEntry = require.resolve('pdf-parse');
+        const bundledWorker = path.join(path.dirname(pdfParseEntry), 'pdf.worker.mjs');
+        if (fs.existsSync(bundledWorker)) {
+          const workerMod = await import(pathToFileURL(bundledWorker).href);
+          if (workerMod && workerMod.WorkerMessageHandler) {
+            globalThis.pdfjsWorker = workerMod;
+            return workerMod;
+          }
+        }
+      } catch {
+        /* biarkan pdf-parse memakai mekanisme bawaan */
+      }
+
+      return null;
+    })();
+  }
+  return cachedPdfWorkerPromise;
+}
+
+async function loadPdfParse() {
+  ensurePdfRuntimePolyfills();
+  await ensurePdfWorkerLoaded();
   if (!cachedPdfParse) {
     // Dimuat secara lazy agar cold start serverless (auth/health) tidak terbebani
     // atau gagal oleh dependensi native pdfjs-dist / @napi-rs/canvas.
@@ -111,7 +271,7 @@ function createExtractorService(config) {
 
     try {
       if (format === 'pdf') {
-        const PDFParse = loadPdfParse();
+        const PDFParse = await loadPdfParse();
         const parser = new PDFParse({ data: new Uint8Array(fs.readFileSync(filePath)) });
         try {
           const keluaran = await parser.getText();

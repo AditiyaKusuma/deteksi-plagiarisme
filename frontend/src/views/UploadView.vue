@@ -179,6 +179,20 @@ function pesanGagal(err) {
       message: 'Pastikan backend sudah berjalan (npm start), lalu coba lagi.',
     };
   }
+  if (err?.status === 413) {
+    return {
+      variant: 'warning',
+      title: 'Ukuran berkas melebihi batas server',
+      message: errorMessage(err),
+    };
+  }
+  if (err?.status === 504) {
+    return {
+      variant: 'warning',
+      title: 'Analisis melebihi batas waktu server',
+      message: errorMessage(err),
+    };
+  }
   if (err?.timeout) {
     return {
       variant: 'warning',

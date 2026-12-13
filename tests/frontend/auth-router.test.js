@@ -87,8 +87,14 @@ describe('auth store (HttpOnly cookie session) & router guards', () => {
     expect(router.currentRoute.value.path).toBe('/login');
     expect(router.currentRoute.value.query.redirect).toBe('/upload');
 
-    // 2) Rute publik /langganan tetap dapat diakses oleh tamu
+    // 2) Rute publik /langganan tetap dapat diakses oleh tamu & /premium diarahkan ke /langganan
     await router.push('/langganan');
+    expect(router.currentRoute.value.path).toBe('/langganan');
+
+    await router.push('/premium');
+    expect(router.currentRoute.value.path).toBe('/langganan');
+
+    await router.push('/pricing');
     expect(router.currentRoute.value.path).toBe('/langganan');
 
     // 3) Mahasiswa yang sudah login dialihkan ke /login-admin saat membuka /admin/paket

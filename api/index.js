@@ -21,13 +21,7 @@ module.exports = (req, res) => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(JSON.stringify({
         status: 'error',
-        message: 'Layanan backend gagal diinisialisasi di server.',
-        detail: {
-          error_name: err?.name || 'Error',
-          error_code: err?.code || null,
-          error_message: err?.message || String(err),
-          node_version: process.version,
-        },
+        message: 'Layanan backend sedang tidak tersedia. Silakan coba lagi beberapa saat lagi.',
       }));
     }
     return undefined;

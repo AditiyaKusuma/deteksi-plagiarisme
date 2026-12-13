@@ -19,11 +19,14 @@ import {
 } from 'lucide-vue-next';
 import StatCard from '@/components/StatCard.vue';
 import { auth, isAuthenticated } from '@/stores/auth';
-import { request } from '@/lib/api';
+import { health, request } from '@/lib/api';
 import { btn, badge } from '@/lib/ui';
 
 const loading = ref(true);
 const summary = ref({ total: 0, average: 0, high: 0 });
+const freeQuota = ref(3);
+const freeMaxMb = ref(50);
+const premiumMaxMb = ref(100);
 
 const totalText = computed(() => (loading.value ? '—' : String(summary.value.total)));
 const averageText = computed(() =>
@@ -73,14 +76,29 @@ async function loadSummary() {
   }
 }
 
-onMounted(loadSummary);
+async function loadLimits() {
+  try {
+    const info = await health();
+    const bayar = info?.pembayaran;
+    if (Number(bayar?.free_kuota_bulanan) >= 1) freeQuota.value = Number(bayar.free_kuota_bulanan);
+    if (Number(bayar?.free_maks_mb) >= 1) freeMaxMb.value = Number(bayar.free_maks_mb);
+    if (Number(bayar?.premium_maks_mb) >= 1) premiumMaxMb.value = Number(bayar.premium_maks_mb);
+  } catch {
+    /* gunakan nilai bawaan jika /api/health tidak terjangkau */
+  }
+}
+
+onMounted(() => {
+  loadSummary();
+  loadLimits();
+});
 watch(() => auth.token, loadSummary);
 
 const features = [
   {
     icon: CloudUpload,
     title: 'Unggah Dokumen',
-    description: 'Unggah proposal atau laporan Tugas Akhir dalam format PDF, DOC, atau DOCX.',
+    description: 'Unggah proposal atau laporan Tugas Akhir dalam format PDF atau DOCX.',
   },
   {
     icon: FileSearch,
@@ -190,9 +208,9 @@ const levels = [
 
           <p class="mt-5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
             <Info class="h-3.5 w-3.5" />
-            PDF, DOC, atau DOCX &middot; Gratis 3×/bulan (maks. 50 MB) &middot;
+            PDF atau DOCX &middot; Gratis {{ freeQuota }}×/bulan (maks. {{ freeMaxMb }} MB) &middot;
             <RouterLink to="/langganan" class="font-semibold text-brand-700 hover:underline">
-              Premium unlimited hingga 100 MB
+              Premium unlimited hingga {{ premiumMaxMb }} MB
             </RouterLink>
           </p>
         </div>

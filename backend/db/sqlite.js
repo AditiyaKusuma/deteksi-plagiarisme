@@ -229,6 +229,16 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at   TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS file_blobs (
+  kategori        TEXT NOT NULL,
+  nama_tersimpan  TEXT NOT NULL,
+  mime_type       TEXT,
+  ukuran_byte     INTEGER,
+  konten          BLOB NOT NULL,
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (kategori, nama_tersimpan)
+);
+
 CREATE INDEX IF NOT EXISTS idx_dokumen_user_id ON dokumen(user_id);
 CREATE INDEX IF NOT EXISTS idx_dokumen_created_at ON dokumen(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dokumen_nim ON dokumen(nim);
@@ -432,6 +442,18 @@ function createDatabase(config) {
     db.exec('BEGIN');
     try {
       const result = fn();
+      if (result && typeof result.then === 'function') {
+        return result.then(
+          (val) => {
+            db.exec('COMMIT');
+            return val;
+          },
+          (err) => {
+            try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+            throw err;
+          },
+        );
+      }
       db.exec('COMMIT');
       return result;
     } catch (err) {
@@ -741,6 +763,24 @@ function createDatabase(config) {
   );
 
   const stmtGetAiConfig = db.prepare('SELECT * FROM ai_config WHERE id = 1');
+  const stmtUpsertFileBlob = db.prepare(`
+    INSERT INTO file_blobs (kategori, nama_tersimpan, mime_type, ukuran_byte, konten, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(kategori, nama_tersimpan) DO UPDATE SET
+      mime_type = excluded.mime_type,
+      ukuran_byte = excluded.ukuran_byte,
+      konten = excluded.konten,
+      created_at = excluded.created_at
+  `);
+  const stmtGetFileBlob = db.prepare(`
+    SELECT kategori, nama_tersimpan, mime_type, ukuran_byte, konten, created_at
+    FROM file_blobs
+    WHERE kategori = ? AND nama_tersimpan = ?
+  `);
+  const stmtDeleteFileBlob = db.prepare(`
+    DELETE FROM file_blobs
+    WHERE kategori = ? AND nama_tersimpan = ?
+  `);
   const stmtUpsertAiConfig = db.prepare(`
     INSERT INTO ai_config (
       id, aktif, penyedia, model, endpoint, api_key, suhu, max_token, timeout,
@@ -2068,6 +2108,47 @@ function createDatabase(config) {
     return true;
   }
 
+  function saveFileBlob({
+    kategori,
+    nama_tersimpan,
+    mime_type = null,
+    ukuran_byte = null,
+    konten,
+    created_at = new Date().toISOString(),
+  }) {
+    if (!kategori || !nama_tersimpan || !konten) return false;
+    const buf = Buffer.isBuffer(konten) ? konten : Buffer.from(konten);
+    stmtUpsertFileBlob.run(
+      String(kategori),
+      String(nama_tersimpan),
+      mime_type || null,
+      ukuran_byte ?? buf.length,
+      buf,
+      created_at,
+    );
+    return true;
+  }
+
+  function getFileBlob(kategori, namaTersimpan) {
+    if (!kategori || !namaTersimpan) return null;
+    const row = stmtGetFileBlob.get(String(kategori), String(namaTersimpan));
+    if (!row || !row.konten) return null;
+    return {
+      kategori: row.kategori,
+      nama_tersimpan: row.nama_tersimpan,
+      mime_type: row.mime_type || null,
+      ukuran_byte: row.ukuran_byte != null ? Number(row.ukuran_byte) : row.konten.length,
+      konten: Buffer.from(row.konten),
+      created_at: row.created_at || null,
+    };
+  }
+
+  function deleteFileBlob(kategori, namaTersimpan) {
+    if (!kategori || !namaTersimpan) return false;
+    const info = stmtDeleteFileBlob.run(String(kategori), String(namaTersimpan));
+    return Number(info.changes || 0) > 0;
+  }
+
   function close() {
     try {
       db.close();
@@ -2079,6 +2160,10 @@ function createDatabase(config) {
   migrateAndSeed();
 
   return {
+    driver: 'sqlite',
+    isPersistent: !config.IS_VERCEL,
+    storageMode: config.STORAGE_MODE || (config.IS_VERCEL ? 'ephemeral-tmp' : 'persistent-disk'),
+    ready: Promise.resolve(),
     dbPath: config.SQLITE_FILE,
     dbRelPath: path.relative(config.ROOT_DIR, config.SQLITE_FILE) || config.SQLITE_FILE,
     listUsers,
@@ -2133,6 +2218,9 @@ function createDatabase(config) {
     getAiConfig,
     hasAiConfig,
     saveAiConfig,
+    saveFileBlob,
+    getFileBlob,
+    deleteFileBlob,
     close,
   };
 }

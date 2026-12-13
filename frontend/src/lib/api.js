@@ -240,6 +240,15 @@ export function errorMessage(err) {
     }
     return 'Sesi kamu sudah berakhir. Silakan masuk kembali.';
   }
+  if (err.status === 429) {
+    const base = err.message || 'Terlalu banyak permintaan.';
+    const sec = Number(err.detail?.retry_after_seconds);
+    if (Number.isFinite(sec) && sec > 0 && !/coba lagi dalam/i.test(base)) {
+      const label = sec >= 60 ? `${Math.ceil(sec / 60)} menit` : `${Math.ceil(sec)} detik`;
+      return `${base} Coba lagi dalam ${label}.`;
+    }
+    return base;
+  }
   if (err.status === 403) return err.message || 'Akses ditolak.';
   return err.message || 'Permintaan gagal diproses.';
 }

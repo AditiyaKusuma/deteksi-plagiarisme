@@ -25,12 +25,12 @@ import { formatDateTimeShort } from '@/lib/format';
 import { btn, badge, inputClass } from '@/lib/ui';
 
 const MODEL_SUGGESTIONS = {
-  openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'],
-  gemini: ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash'],
+  openai: ['gpt-4o-mini', 'gpt-4o', 'llama-3.3-70b-versatile'],
+  gemini: ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'],
   anthropic: ['claude-3-5-haiku-latest', 'claude-3-5-sonnet-latest'],
   mistral: ['mistral-small-latest', 'mistral-large-latest'],
   ollama: ['llama3.1:8b', 'qwen2.5:7b', 'mistral:7b'],
-  lainnya: [],
+  lainnya: ['llama-3.3-70b-versatile', 'deepseek-chat'],
 };
 
 const PROVIDER_LABELS = {
@@ -44,10 +44,11 @@ const PROVIDER_LABELS = {
 
 const ENDPOINT_SUGGESTIONS = {
   openai: 'https://api.openai.com/v1/chat/completions',
-  gemini: 'https://generativelanguage.googleapis.com/v1beta/models',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
   anthropic: 'https://api.anthropic.com/v1/messages',
   mistral: 'https://api.mistral.ai/v1/chat/completions',
   ollama: 'http://localhost:11434/v1/chat/completions',
+  lainnya: 'https://api.groq.com/openai/v1/chat/completions',
 };
 
 const DEFAULT_CONFIG = {
@@ -88,6 +89,7 @@ const form = reactive({
 });
 
 const isDev = import.meta.env.DEV;
+const isVercel = ref(false);
 const loading = ref(true);
 const saving = ref(false);
 const testing = ref(false);
@@ -160,6 +162,23 @@ function showAlert(variant, title, messages) {
   nextTick(() => alertRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
 }
 
+function isLoopbackUrl(rawUrl) {
+  try {
+    const host = new URL(String(rawUrl || '').trim()).hostname.toLowerCase();
+    return (
+      host === 'localhost'
+      || host === '127.0.0.1'
+      || host === '0.0.0.0'
+      || host === '::1'
+      || host === '[::1]'
+      || host.endsWith('.localhost')
+      || /^127\./.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
 const modelSuggestions = computed(() => MODEL_SUGGESTIONS[form.penyedia] || []);
 
 const validation = computed(() => {
@@ -176,11 +195,12 @@ const validation = computed(() => {
   const maxSize = numberOr(form.maksUkuran, 0);
   const high = numberOr(form.ambangTinggi, -1);
   const medium = numberOr(form.ambangSedang, -1);
+  const loopbackDiCloud = isVercel.value && isLoopbackUrl(endpoint);
 
   const fields = {
     penyedia: !form.penyedia,
     model: model.length < 2,
-    endpoint: !/^https?:\/\/[^\s]+$/i.test(endpoint),
+    endpoint: !/^https?:\/\/[^\s]+$/i.test(endpoint) || loopbackDiCloud,
     apiKey: online && !useStored && key.length < 8,
     suhu:
       temperatureRaw === '' ||
@@ -198,7 +218,11 @@ const validation = computed(() => {
   const messages = [];
   if (fields.penyedia) messages.push('Penyedia layanan wajib dipilih.');
   if (fields.model) messages.push('Nama model wajib diisi (minimal 2 karakter).');
-  if (fields.endpoint) messages.push('Alamat API harus berupa URL http/https yang valid.');
+  if (loopbackDiCloud) {
+    messages.push('Endpoint lokal (localhost/127.0.0.1) tidak dapat dijangkau dari server cloud Vercel. Gunakan Google Gemini, OpenAI, atau Groq.');
+  } else if (fields.endpoint) {
+    messages.push('Alamat API harus berupa URL http/https yang valid.');
+  }
   if (fields.apiKey) {
     messages.push('API Key wajib diisi minimal 8 karakter untuk penyedia layanan daring.');
   }
@@ -257,7 +281,7 @@ const keyHint = computed(() => {
     return {
       tone: 'emerald',
       title: 'Kunci disimpan di server',
-      text: 'API Key dikirim hanya saat kamu menyimpan, disimpan di data/ai-config.json pada server, dan tidak pernah dibaca kembali oleh peramban.',
+      text: 'API Key dikirim hanya saat kamu menyimpan, disimpan di database server, dan tidak pernah dibaca kembali secara utuh oleh peramban.',
     };
   }
   if (apiKeyStored.value) {
@@ -279,6 +303,7 @@ async function loadConfig() {
 
   try {
     const response = await request('/api/admin/ai-config');
+    isVercel.value = Boolean(response?.is_vercel);
     const config = fromServer(response?.config, response?.tersimpan === true);
     applyConfig(config);
     savedConfig.value = { ...config };
@@ -586,10 +611,12 @@ onMounted(loadConfig);
                 />
               </div>
               <p v-if="touched && fieldErrors.endpoint" class="field-error">
-                Alamat API harus berupa URL http/https yang valid.
+                {{ isVercel && isLoopbackUrl(form.endpoint)
+                  ? 'Endpoint lokal (localhost/127.0.0.1) tidak dapat dijangkau dari Vercel. Gunakan penyedia cloud seperti Google Gemini atau Groq.'
+                  : 'Alamat API harus berupa URL http/https yang valid.' }}
               </p>
               <p v-else class="mt-1.5 text-xs text-slate-500">
-                Alamat yang dipanggil sistem saat mengirim teks dokumen untuk dianalisis.
+                Rekomendasi gratis untuk cloud/Vercel: Google Gemini (<code class="text-[11px]">https://generativelanguage.googleapis.com/v1beta</code>) atau Groq (<code class="text-[11px]">https://api.groq.com/openai/v1/chat/completions</code>).
               </p>
             </div>
 

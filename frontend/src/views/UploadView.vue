@@ -41,6 +41,8 @@ const jobProgress = ref(0);
 const jobStage = ref(''); // 'uploading' | 'queued' | 'extracting' | 'analyzing' | 'corpus' | 'completed'
 const jobMessage = ref('');
 const maxMb = ref(50);
+const premiumMaxMb = ref(100);
+const storagePersistent = ref(true);
 let pollTimer = null;
 let unmounted = false;
 
@@ -68,7 +70,7 @@ const fileInput = ref(null);
 const dropzone = ref(null);
 const judulInput = ref(null);
 
-const allowedExtensions = ['pdf', 'doc', 'docx'];
+const allowedExtensions = ['pdf', 'docx'];
 
 const fileError = computed(() => validateFile(file.value));
 
@@ -76,8 +78,11 @@ function validateFile(value) {
   if (!value) return 'Pilih berkas dokumen terlebih dahulu.';
 
   const ext = extensionOf(value.name);
+  if (ext === 'doc') {
+    return 'Format Word 97-2003 (.doc) tidak didukung. Simpan ulang berkas sebagai .docx atau PDF terlebih dahulu.';
+  }
   if (!allowedExtensions.includes(ext)) {
-    return 'Format berkas tidak didukung. Gunakan PDF, DOC, atau DOCX.';
+    return 'Format berkas tidak didukung. Gunakan PDF atau DOCX.';
   }
   if (value.size > maxBytes.value) {
     return `Ukuran berkas ${formatBytes(value.size)} melebihi batas maksimal ${maxMb.value} MB.`;
@@ -353,6 +358,11 @@ onMounted(async () => {
     if (typeof healthInfo?.async_upload_supported === 'boolean') {
       asyncUploadSupported.value = healthInfo.async_upload_supported;
     }
+    if (typeof healthInfo?.storage_persistent === 'boolean') {
+      storagePersistent.value = healthInfo.storage_persistent;
+    }
+    const premMb = Number(healthInfo?.pembayaran?.premium_maks_mb);
+    if (premMb >= 1) premiumMaxMb.value = premMb;
   }
 
   if (subResult.status === 'fulfilled') {
@@ -360,10 +370,15 @@ onMounted(async () => {
     if (typeof subRes?.async_upload_supported === 'boolean') {
       asyncUploadSupported.value = subRes.async_upload_supported;
     }
+    if (typeof subRes?.storage_persistent === 'boolean') {
+      storagePersistent.value = subRes.storage_persistent;
+    }
     if (subRes?.subscription) {
       subscription.value = subRes.subscription;
       const mb = Number(subRes.subscription.maks_ukuran_mb);
       if (mb >= 1) maxMb.value = mb;
+      const premMb = Number(subRes.subscription.premium_maks_ukuran_mb);
+      if (premMb >= 1) premiumMaxMb.value = premMb;
     }
     if (subRes?.user) syncSessionUser(subRes.user);
   } else if (healthResult.status === 'fulfilled') {
@@ -379,7 +394,7 @@ onMounted(async () => {
     <PageHeader
       eyebrow="Pemeriksaan Dokumen"
       title="Unggah Dokumen Proposal / Laporan Tugas Akhir"
-      description="Lengkapi judul dan jenis dokumen, lalu unggah berkas PDF, DOC, atau DOCX. Sistem akan mengekstrak teks dan menjalankan analisis AI/LLM."
+      description="Lengkapi judul dan jenis dokumen, lalu unggah berkas PDF atau DOCX. Sistem akan mengekstrak teks dan menjalankan analisis AI/LLM."
     >
       <template #actions>
         <RouterLink to="/riwayat" :class="btn('secondary', 'md')">
@@ -484,7 +499,7 @@ onMounted(async () => {
         :class="btn(subscription.kuota_habis ? 'primary' : 'subtle', 'xs')"
       >
         <Crown class="h-3.5 w-3.5" />
-        Upgrade Premium (Unlimited · 100 MB)
+        {{ premiumMaxMb > maxMb ? `Upgrade Premium (Unlimited · ${premiumMaxMb} MB)` : 'Upgrade Premium (Unlimited)' }}
       </RouterLink>
     </div>
 
@@ -508,8 +523,11 @@ onMounted(async () => {
     >
       <Info class="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
       <p>
-        <strong>Mode Serverless (Vercel):</strong> Pemeriksaan berjalan secara sinkron dalam satu permintaan,
-        ukuran unggahan dibatasi lingkungan serverless (sekitar 4 MB), dan data riwayat/berkas bersifat sementara.
+        <strong>Mode Serverless (Vercel):</strong> Pemeriksaan berjalan secara sinkron dalam satu permintaan
+        dengan batas ukuran unggahan <strong>{{ maxMb }} MB</strong>.
+        <template v-if="!storagePersistent">
+          Penyimpanan sementara sedang aktif karena database persisten belum terhubung.
+        </template>
       </p>
     </div>
 
@@ -605,7 +623,7 @@ onMounted(async () => {
               ref="fileInput"
               type="file"
               class="sr-only"
-              accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
               @change="pilihFile"
             />
 
@@ -643,7 +661,7 @@ onMounted(async () => {
                 atau <span class="font-semibold text-brand-700">klik untuk memilih berkas</span>
               </p>
               <p class="mt-3 text-[11px] text-slate-400">
-                PDF, DOC, atau DOCX &middot; maksimal {{ maxMb }} MB
+                PDF atau DOCX &middot; maksimal {{ maxMb }} MB
               </p>
             </div>
 
@@ -796,7 +814,7 @@ onMounted(async () => {
           <ul class="mt-4 space-y-3 text-sm text-slate-600">
             <li class="flex items-start gap-2.5">
               <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
-              Format <strong class="font-semibold text-slate-800">PDF, DOC, atau DOCX</strong>.
+              Format <strong class="font-semibold text-slate-800">PDF atau DOCX</strong>.
             </li>
             <li class="flex items-start gap-2.5">
               <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />

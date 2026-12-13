@@ -24,11 +24,19 @@ function createUploadMiddleware(config) {
     },
   });
 
+  const maxDocFileSize = config.EFFECTIVE_MAX_FILE_SIZE || config.MAX_FILE_SIZE;
+  const maxProofFileSize = config.EFFECTIVE_MAX_PROOF_SIZE || config.MAX_PROOF_SIZE;
+  const maxProofMb = Math.max(1, Math.round(maxProofFileSize / (1024 * 1024)));
+
   const upload = multer({
     storage: penyimpanan,
-    limits: { fileSize: config.MAX_FILE_SIZE, files: 1, fields: 30 },
+    limits: { fileSize: maxDocFileSize, files: 1, fields: 30 },
     fileFilter: (req, file, cb) => {
       const ekstensi = path.extname(file.originalname).toLowerCase();
+      if (ekstensi === '.doc') {
+        return cb(new AppError(400,
+          'Format Word 97-2003 (.doc) tidak didukung. Simpan ulang dokumen sebagai .docx atau PDF.'));
+      }
       if (!config.ALLOWED_EXT.includes(ekstensi)) {
         return cb(new AppError(400,
           'Format berkas tidak didukung. Gunakan berkas PDF atau DOCX '
@@ -55,12 +63,12 @@ function createUploadMiddleware(config) {
 
   const uploadBukti = multer({
     storage: penyimpananBukti,
-    limits: { fileSize: config.MAX_PROOF_SIZE, files: 1, fields: 10 },
+    limits: { fileSize: maxProofFileSize, files: 1, fields: 10 },
     fileFilter: (req, file, cb) => {
       const ekstensi = path.extname(file.originalname).toLowerCase();
       if (!config.ALLOWED_PROOF_EXT.includes(ekstensi)) {
         return cb(new AppError(400,
-          'Format bukti pembayaran tidak didukung. Gunakan JPG, PNG, WEBP, atau PDF (maksimal 5 MB).'));
+          `Format bukti pembayaran tidak didukung. Gunakan JPG, PNG, WEBP, atau PDF (maksimal ${maxProofMb} MB).`));
       }
       return cb(null, true);
     },

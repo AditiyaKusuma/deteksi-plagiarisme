@@ -46,18 +46,19 @@ function publikPengguna(user) {
   };
 }
 
-function createAuthRouter({ config, db, tokenService, authMiddleware, authLimiter }) {
+function createAuthRouter({ config, db, tokenService, authMiddleware, authLimiter, registerLimiter }) {
   const router = express.Router();
   const { wajibLogin } = authMiddleware;
+  const limiterDaftar = registerLimiter || authLimiter;
 
   function cekDefaultPasswordWarning(user) {
     if (!user || user.peran !== config.PERAN_ADMIN) return false;
     return periksaPassword('admin123', user.password_hash);
   }
 
-  function buatResponsLogin(req, res, pengguna, extra = {}, statusCode = 200) {
+  async function buatResponsLogin(req, res, pengguna, extra = {}, statusCode = 200) {
     const sekarang = new Date().toISOString();
-    db.updateLastLogin(pengguna.id, sekarang);
+    await db.updateLastLogin(pengguna.id, sekarang);
     const updatedUser = { ...pengguna, terakhir_masuk: sekarang };
 
     const { token, payload } = tokenService.buatTokenSesi(updatedUser);
@@ -84,7 +85,7 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
   }
 
   /* -------------------- POST /api/auth/register (UC-01) -------------------- */
-  router.post('/auth/register', authLimiter, (req, res, next) => {
+  router.post('/auth/register', limiterDaftar, async (req, res, next) => {
     try {
       const body  = req.body || {};
       const nama  = ambilField(body, 'nama', 'nama_lengkap', 'namaLengkap', 'name');
@@ -111,12 +112,12 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
       if (peran && peran !== config.PERAN_MAHASISWA.toLowerCase()) {
         throw new AppError(400, 'Pendaftaran ini hanya untuk akun Mahasiswa.', { peran });
       }
-      if (db.findUserByEmail(email)) {
+      if (await db.findUserByEmail(email)) {
         throw new AppError(409, `Email ${email} sudah terdaftar. `
           + 'Silakan masuk atau gunakan email lain.', { email });
       }
 
-      const pengguna = db.createUser({
+      const pengguna = await db.createUser({
         id: buatIdPengguna(),
         nama,
         nim: nim || null,
@@ -141,7 +142,7 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
   });
 
   /* --------------------- POST /api/auth/login (UC-02) ---------------------- */
-  router.post('/auth/login', authLimiter, (req, res, next) => {
+  router.post('/auth/login', authLimiter, async (req, res, next) => {
     try {
       const body  = req.body || {};
       const email = ambilField(body, 'email', 'surel', 'username').toLowerCase();
@@ -152,7 +153,7 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
         throw new AppError(400, 'Field "email" dan "password" wajib diisi.');
       }
 
-      const pengguna = db.findUserByEmail(email);
+      const pengguna = await db.findUserByEmail(email);
 
       if (!pengguna || !periksaPassword(sandi, pengguna.password_hash)) {
         console.warn(`[auth] gagal masuk: ${email || '(email kosong)'}`);
@@ -176,21 +177,25 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
       }
 
       console.log(`[auth] masuk: ${pengguna.email} (${pengguna.peran})`);
-      return buatResponsLogin(req, res, pengguna);
+      return await buatResponsLogin(req, res, pengguna);
     } catch (err) {
       return next(err);
     }
   });
 
   /* ----------------------- POST /api/auth/logout --------------------------- */
-  router.post('/auth/logout', (req, res) => {
-    const token = authMiddleware.ambilTokenPermintaan(req);
-    const payload = token ? tokenService.bacaTokenSesi(token) : null;
-    if (token && payload) {
-      db.revokeToken(hashToken(token), payload.exp);
+  router.post('/auth/logout', async (req, res, next) => {
+    try {
+      const token = authMiddleware.ambilTokenPermintaan(req);
+      const payload = token ? tokenService.bacaTokenSesi(token) : null;
+      if (token && payload) {
+        await db.revokeToken(hashToken(token), payload.exp);
+      }
+      clearSessionCookie(req, res);
+      return res.json({ status: 'success', message: 'Berhasil keluar dari sesi.' });
+    } catch (err) {
+      return next(err);
     }
-    clearSessionCookie(req, res);
-    res.json({ status: 'success', message: 'Berhasil keluar dari sesi.' });
   });
 
   /* ------------------------- GET /api/auth/me ------------------------------ */
@@ -203,7 +208,7 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
   });
 
   /* ---------------------- PATCH /api/auth/profile -------------------------- */
-  router.patch('/auth/profile', wajibLogin, (req, res, next) => {
+  router.patch('/auth/profile', wajibLogin, async (req, res, next) => {
     try {
       const body = req.body || {};
       const nama = body.nama !== undefined
@@ -223,19 +228,19 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
         throw new AppError(400, 'Field "nim" harus berupa angka 8-12 digit.', { field: 'nim', nim: nimRaw });
       }
 
-      const diperbarui = db.updateUserProfile(req.pengguna.id, { nama, nim: nimRaw || null });
-      res.json({
+      const diperbarui = await db.updateUserProfile(req.pengguna.id, { nama, nim: nimRaw || null });
+      return res.json({
         status: 'success',
         message: 'Profil akun berhasil diperbarui.',
         user: publikPengguna(diperbarui),
       });
     } catch (err) {
-      next(err);
+      return next(err);
     }
   });
 
   /* ---------------------- PATCH /api/auth/password ------------------------- */
-  router.patch('/auth/password', wajibLogin, authLimiter, (req, res, next) => {
+  router.patch('/auth/password', wajibLogin, authLimiter, async (req, res, next) => {
     try {
       const body = req.body || {};
       const sandiLama = String(body.current_password ?? body.password_lama ?? body.old_password ?? '');
@@ -255,15 +260,15 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
       }
 
       const tokenValidAfter = Math.max(Date.now(), Number(req.pengguna.token_valid_after) || 0) + 1;
-      const diperbarui = db.updateUserPassword(req.pengguna.id, hashPassword(sandiBaru), tokenValidAfter);
+      const diperbarui = await db.updateUserPassword(req.pengguna.id, hashPassword(sandiBaru), tokenValidAfter);
       if (req.token && req.sesi) {
-        db.revokeToken(hashToken(req.token), req.sesi.exp);
+        await db.revokeToken(hashToken(req.token), req.sesi.exp);
       }
 
       const { token, payload } = tokenService.buatTokenSesi(diperbarui);
       setSessionCookie(req, res, token, config.AUTH_TTL_MS);
 
-      res.json({
+      return res.json({
         status: 'success',
         message: 'Password berhasil diperbarui.',
         token,
@@ -272,7 +277,7 @@ function createAuthRouter({ config, db, tokenService, authMiddleware, authLimite
         user: publikPengguna(diperbarui),
       });
     } catch (err) {
-      next(err);
+      return next(err);
     }
   });
 

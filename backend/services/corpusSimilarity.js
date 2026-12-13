@@ -399,14 +399,14 @@ function createCorpusSimilarityService({ db }) {
     return setCand;
   }
 
-  function siapkanKonteksTarget({
+  function bangunKonteksTarget({
     teks,
     userId = null,
     userEmail = null,
     excludeDokumenId = null,
     abaikanDaftarPustaka = true,
     abaikanKutipan = true,
-  }) {
+  }, kandidat) {
     const teksUtuh = potongTeksKorpus(teks);
     const targetHash = hitungHashTeks(teksUtuh);
     const praTarget = bersihkanTeksUntukAnalisis(teksUtuh, {
@@ -416,7 +416,9 @@ function createCorpusSimilarityService({ db }) {
     const teksAnalisis = praTarget.teks;
     const targetCompareHash = hitungHashTeks(teksAnalisis);
     const targetTokens = tokenisasiKata(teksAnalisis);
+    const userIdNorm = userId ? String(userId).trim().toLowerCase() : null;
     const emailNorm = userEmail ? String(userEmail).trim().toLowerCase() : null;
+    const excludeDokumenIdNorm = excludeDokumenId ? String(excludeDokumenId).trim().toLowerCase() : null;
     const filterKey = `${abaikanDaftarPustaka ? '1' : '0'}:${abaikanKutipan ? '1' : '0'}`;
 
     const filterPengecualian = {
@@ -426,8 +428,8 @@ function createCorpusSimilarityService({ db }) {
       jumlah_kutipan_dihapus: praTarget.jumlah_kutipan_dihapus,
     };
 
-    const kandidat = db.listCorpusDocuments(excludeDokumenId);
-    sinkronkanCacheDenganKorpus(kandidat);
+    const daftarKandidat = Array.isArray(kandidat) ? kandidat : [];
+    sinkronkanCacheDenganKorpus(daftarKandidat);
 
     const k = ukuranShingle(targetTokens.length);
     const targetShingles = buatShingles(targetTokens, k);
@@ -449,13 +451,15 @@ function createCorpusSimilarityService({ db }) {
       targetHash,
       targetCompareHash,
       targetTokens,
-      emailNorm,
       userId,
+      userIdNorm,
+      emailNorm,
+      excludeDokumenIdNorm,
       abaikanDaftarPustaka,
       abaikanKutipan,
       filterKey,
       filterPengecualian,
-      kandidat,
+      kandidat: daftarKandidat,
       k,
       targetShingles,
       segmenTarget,
@@ -465,14 +469,32 @@ function createCorpusSimilarityService({ db }) {
     };
   }
 
+  function siapkanKonteksTarget(params) {
+    const kandidat = db.listCorpusDocuments(params?.excludeDokumenId || null);
+    return bangunKonteksTarget(params || {}, kandidat);
+  }
+
+  async function siapkanKonteksTargetAsync(params) {
+    const kandidat = await db.listCorpusDocuments(params?.excludeDokumenId || null);
+    return bangunKonteksTarget(params || {}, kandidat);
+  }
+
   function evaluasiSatuKandidat(doc, ctx, matchedShinglesOtherUsers, cocokOrangLain, cocokSendiri) {
+    if (
+      ctx.excludeDokumenIdNorm
+      && String(doc.dokumen_id || '').trim().toLowerCase() === ctx.excludeDokumenIdNorm
+    ) {
+      return;
+    }
+
     const entry = ambilIndeksKandidat(doc, ctx);
     if (!entry || entry.tokens.length < 4) return;
 
+    const docUserId = doc.user_id ? String(doc.user_id).trim().toLowerCase() : null;
+    const docEmail = doc.user_email ? String(doc.user_email).trim().toLowerCase() : null;
     const isSameUser = Boolean(
-      (ctx.userId && doc.user_id && String(ctx.userId) === String(doc.user_id))
-      || (!ctx.userId && ctx.emailNorm && doc.user_email
-        && ctx.emailNorm === String(doc.user_email).trim().toLowerCase()),
+      (ctx.userIdNorm && docUserId && ctx.userIdNorm === docUserId)
+      || (ctx.emailNorm && docEmail && ctx.emailNorm === docEmail),
     );
 
     let containment = 0;
@@ -644,7 +666,7 @@ function createCorpusSimilarityService({ db }) {
    * agar korpus besar tidak memblokir permintaan HTTP lain.
    */
   async function analisisKemiripanKorpusAsync(params) {
-    const ctx = siapkanKonteksTarget(params || {});
+    const ctx = await siapkanKonteksTargetAsync(params || {});
     if (!ctx.targetTokens.length || !ctx.kandidat.length) {
       return hasilKosong(ctx);
     }

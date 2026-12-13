@@ -12,14 +12,24 @@ function createErrorHandler(config) {
   // eslint-disable-next-line no-unused-vars
   return function errorHandler(err, req, res, next) {
     if (err instanceof multer.MulterError) {
+      const batasByte = config.EFFECTIVE_MAX_FILE_SIZE || config.MAX_FILE_SIZE;
       const pesan = err.code === 'LIMIT_FILE_SIZE'
-        ? `Ukuran berkas melebihi batas maksimal ${ukuranTerbaca(config.MAX_FILE_SIZE)}.`
+        ? `Ukuran berkas melebihi batas maksimal ${ukuranTerbaca(batasByte)}.`
         : `Permintaan unggah berkas tidak valid (${err.code}).`;
       return res.status(400).json({ status: 'error', message: pesan });
     }
 
-    const statusCode = err.statusCode || 500;
+    const isOperational = err instanceof AppError || err?.isOperational === true;
+    const statusCode = err?.statusCode || 500;
     if (statusCode >= 500) console.error('[error]', err);
+
+    // Jangan bocorkan detail error internal / stack / host pada error 5xx non-operasional.
+    if (!isOperational && statusCode >= 500) {
+      return res.status(statusCode).json({
+        status: 'error',
+        message: 'Terjadi kesalahan internal pada server. Silakan coba lagi beberapa saat lagi.',
+      });
+    }
 
     return res.status(statusCode).json({
       status: 'error',

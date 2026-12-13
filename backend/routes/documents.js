@@ -38,6 +38,16 @@ function createDocumentsRouter({
     return Boolean(pemilik) && pemilik === pengguna.id;
   }
 
+  function sanitasiRekamanPublik(rekaman) {
+    if (!rekaman || !rekaman.llm) return rekaman;
+    const llmAman = { ...rekaman.llm };
+    delete llmAman.endpoint_host;
+    return {
+      ...rekaman,
+      llm: llmAman,
+    };
+  }
+
   /**
    * Validasi berkas, kuota, metadata, dan ekstraksi teks.
    * Dipakai bersama oleh alur sinkron (POST /api/upload) dan asinkron (POST /api/upload/async).
@@ -51,12 +61,16 @@ function createDocumentsRouter({
       throw new AppError(400, 'Berkas kosong atau tidak dapat dibaca.');
     }
 
-    const statusLangganan = paymentService.getSubscriptionStatus(req.pengguna);
+    const statusLangganan = await paymentService.getSubscriptionStatus(req.pengguna);
+    const premMaxMbEfektif = statusLangganan.premium_maks_ukuran_mb
+      || config.EFFECTIVE_PREMIUM_MAX_FILE_MB
+      || config.PREMIUM_MAX_FILE_MB;
+
     if (statusLangganan.kuota_habis) {
       throw new AppError(402,
         `Kuota pemeriksaan gratis bulan ini (${statusLangganan.kuota_bulanan}×/bulan) sudah habis. `
         + 'Upgrade ke paket Premium untuk pemeriksaan tanpa batas dan ukuran berkas hingga '
-        + `${config.PREMIUM_MAX_FILE_MB} MB.`,
+        + `${premMaxMbEfektif} MB.`,
         {
           code: 'QUOTA_EXCEEDED',
           kuota_bulanan: statusLangganan.kuota_bulanan,
@@ -67,8 +81,8 @@ function createDocumentsRouter({
 
     const batasMb = statusLangganan.maks_ukuran_mb;
     if (berkas.size > batasMb * 1024 * 1024) {
-      const saranUpgrade = !statusLangganan.is_premium && !statusLangganan.is_admin
-        ? ` Upgrade ke paket Premium untuk batas ukuran berkas hingga ${config.PREMIUM_MAX_FILE_MB} MB.`
+      const saranUpgrade = !statusLangganan.is_premium && !statusLangganan.is_admin && premMaxMbEfektif > batasMb
+        ? ` Upgrade ke paket Premium untuk batas ukuran berkas hingga ${premMaxMbEfektif} MB.`
         : '';
       throw new AppError(400,
         `Ukuran berkas ${ukuranTerbaca(berkas.size)} melebihi batas ${batasMb} MB `
@@ -83,7 +97,7 @@ function createDocumentsRouter({
 
     if (path.extname(berkas.originalname).toLowerCase() === '.doc') {
       throw new AppError(400,
-        'Format Word 97-2003 (.doc) belum didukung. Buka berkas di Word lalu '
+        'Format Word 97-2003 (.doc) tidak didukung. Buka berkas di Word lalu '
         + '"Save As" ke .docx (atau ekspor ke PDF), kemudian unggah kembali.',
         { format: '.doc', didukung: ['pdf', 'docx'] });
     }
@@ -147,11 +161,12 @@ function createDocumentsRouter({
     const { berkas, akun, statusLangganan, meta, opsiFilter, ekstraksi } = konteks;
     const { abaikanDaftarPustaka, abaikanKutipan } = opsiFilter;
     const waktuProses = new Date();
-    const lapor = (patch) => {
-      if (typeof onProgress === 'function') onProgress(patch);
+    const resultId = buatIdHasil(waktuProses);
+    const lapor = async (patch) => {
+      if (typeof onProgress === 'function') await onProgress(patch);
     };
 
-    lapor({
+    await lapor({
       status: 'analyzing',
       tahap: 'analyzing',
       progress: 35,
@@ -168,11 +183,11 @@ function createDocumentsRouter({
       ekstraksi,
       { pengguna: akun },
       opsiFilter,
-      (llmProg) => {
+      async (llmProg) => {
         const totalBag = Math.max(Number(llmProg.total_bagian) || 1, 1);
         const bagSaatIni = Math.min(Math.max(Number(llmProg.bagian_saat_ini) || 1, 1), totalBag);
         const pct = Math.min(75, 35 + Math.round(((bagSaatIni - 1) / totalBag) * 40));
-        lapor({
+        await lapor({
           status: 'analyzing',
           tahap: 'analyzing',
           progress: pct,
@@ -183,14 +198,14 @@ function createDocumentsRouter({
       },
     );
 
-    const pengaturan = aiConfigService.konfigLlm();
+    const pengaturan = await aiConfigService.konfigLlm();
 
     let analisisAkhir = analisis;
     let teksKorpusSimpan = null;
     let engineLabel = info.label;
 
     if (corpusSimilarityService) {
-      lapor({
+      await lapor({
         status: 'corpus',
         tahap: 'corpus',
         progress: 80,
@@ -205,6 +220,7 @@ function createDocumentsRouter({
         teks: ekstraksi.teks,
         userId: akun.id || null,
         userEmail: akun.email || null,
+        excludeDokumenId: resultId,
         abaikanDaftarPustaka,
         abaikanKutipan,
       });
@@ -212,7 +228,11 @@ function createDocumentsRouter({
       const { analisisGabungan, ringkasanKorpus } = corpusSimilarityService.gabungkanDenganAnalisisLlm({
         analisis,
         corpus: hasilKorpus,
-        klasifikasiFn: aiConfigService.klasifikasiIndikasi,
+        klasifikasiFn: (skor) => aiConfigService.klasifikasiDariAmbang(
+          skor,
+          pengaturan.ambangTinggi,
+          pengaturan.ambangSedang,
+        ),
         tampilSumber: pengaturan.tampilSumber,
       });
       analisisAkhir = analisisGabungan;
@@ -232,7 +252,7 @@ function createDocumentsRouter({
           : ''));
     }
 
-    lapor({
+    await lapor({
       status: 'corpus',
       tahap: 'finalizing',
       progress: 92,
@@ -249,7 +269,7 @@ function createDocumentsRouter({
 
     const rekaman = {
       ...analisisAkhir,
-      id: buatIdHasil(waktuProses),
+      id: resultId,
       created_at: waktuProses.toISOString(),
       riwayat_tersimpan: riwayatTersimpan,
       analysis_engine: engineLabel,
@@ -264,7 +284,6 @@ function createDocumentsRouter({
       llm: {
         mode: info.mode,
         model: info.model,
-        endpoint_host: info.endpoint_host,
         json_mode: info.json_mode,
         percobaan: info.percobaan,
         durasi_ms: info.durasi_ms,
@@ -293,22 +312,42 @@ function createDocumentsRouter({
     }
 
     if (riwayatTersimpan) {
-      db.insertResult(teksKorpusSimpan ? { ...rekaman, _corpus_teks: teksKorpusSimpan } : rekaman);
+      await db.insertResult(teksKorpusSimpan ? { ...rekaman, _corpus_teks: teksKorpusSimpan } : rekaman);
+      // Simpan salinan biner berkas di DB blob untuk berkas <= 5 MB atau pada Postgres/Vercel
+      // agar berkas asli tetap dapat diunduh lintas-instance serverless.
+      if (
+        typeof db.saveFileBlob === 'function'
+        && (db.driver === 'postgres' || config.IS_VERCEL || berkas.size <= 5 * 1024 * 1024)
+      ) {
+        try {
+          const konten = await fs.promises.readFile(berkas.path);
+          await db.saveFileBlob({
+            kategori: 'document',
+            nama_tersimpan: berkas.filename,
+            mime_type: berkas.mimetype,
+            ukuran_byte: berkas.size,
+            konten,
+            created_at: rekaman.created_at,
+          });
+        } catch (err) {
+          console.warn('[simpan] Gagal menyimpan blob berkas ke database:', err?.message || err);
+        }
+      }
     } else {
       await hapusBerkas(berkas);
       console.log('[simpan] simpanRiwayat=false -> hasil tidak dimasukkan ke riwayat dan berkas sementara dihapus.');
     }
 
     if (akun && akun.id) {
-      db.recordQuotaUsage(akun.id, rekaman.id, statusLangganan.periode_bulan, rekaman.created_at);
+      await db.recordQuotaUsage(akun.id, rekaman.id, statusLangganan.periode_bulan, rekaman.created_at);
     }
 
     return rekaman;
   }
 
-  function perbaruiJobAman(jobId, patch) {
+  async function perbaruiJobAman(jobId, patch) {
     try {
-      db.updateJob(jobId, patch);
+      await db.updateJob(jobId, patch);
     } catch {
       /* DB mungkin sudah ditutup saat shutdown */
     }
@@ -327,7 +366,7 @@ function createDocumentsRouter({
       const konteks = await validasiDanEkstrakUnggahan(req, berkas);
       const jobId = buatIdJob(new Date());
 
-      db.createJob({
+      await db.createJob({
         id: jobId,
         user_id: konteks.akun.id,
         status: 'queued',
@@ -338,10 +377,10 @@ function createDocumentsRouter({
 
       setImmediate(async () => {
         try {
-          const rekaman = await jalankanAnalisisLengkap(konteks, (patch) => {
-            perbaruiJobAman(jobId, patch);
+          const rekaman = await jalankanAnalisisLengkap(konteks, async (patch) => {
+            await perbaruiJobAman(jobId, patch);
           });
-          perbaruiJobAman(jobId, {
+          await perbaruiJobAman(jobId, {
             status: 'completed',
             tahap: 'completed',
             progress: 100,
@@ -353,13 +392,15 @@ function createDocumentsRouter({
         } catch (err) {
           await hapusBerkas(berkas);
           const statusCode = err instanceof AppError ? err.statusCode : 500;
-          perbaruiJobAman(jobId, {
+          await perbaruiJobAman(jobId, {
             status: 'failed',
             tahap: 'failed',
             progress: 100,
-            pesan_status: err?.message || 'Analisis dokumen gagal diproses.',
+            pesan_status: err instanceof AppError ? err.message : 'Analisis dokumen gagal diproses.',
             error_status: statusCode,
-            error_message: err?.message || 'Terjadi kesalahan saat menganalisis dokumen.',
+            error_message: err instanceof AppError
+              ? err.message
+              : 'Terjadi kesalahan saat menganalisis dokumen.',
             error_detail: err instanceof AppError ? (err.detail || null) : null,
             waktu_selesai: new Date().toISOString(),
           });
@@ -386,7 +427,7 @@ function createDocumentsRouter({
     try {
       const konteks = await validasiDanEkstrakUnggahan(req, berkas);
       const rekaman = await jalankanAnalisisLengkap(konteks);
-      return res.status(201).json(rekaman);
+      return res.status(201).json(sanitasiRekamanPublik(rekaman));
     } catch (err) {
       await hapusBerkas(berkas);
       return next(err);
@@ -410,180 +451,220 @@ function createDocumentsRouter({
   router.post('/documents/analyze', wajibLogin, uploadLimiter, terimaBerkas, tanganiUnggah);
 
   /* ------------------------- GET /api/jobs/:id ----------------------------- */
-  router.get('/jobs/:id', wajibLogin, (req, res, next) => {
-    const id = String(req.params.id || '').trim();
-    const job = db.findJobById(id);
+  router.get('/jobs/:id', wajibLogin, async (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const job = await db.findJobById(id);
 
-    if (!job) {
-      return next(new AppError(404, `Job analisis dengan id "${id}" tidak ditemukan.`));
-    }
-    if (job.user_id !== req.pengguna.id && req.pengguna.peran !== config.PERAN_ADMIN) {
-      return next(new AppError(403, 'Akses ditolak: job analisis ini milik akun lain.', { id }));
-    }
+      if (!job) {
+        return next(new AppError(404, `Job analisis dengan id "${id}" tidak ditemukan.`));
+      }
+      if (job.user_id !== req.pengguna.id && req.pengguna.peran !== config.PERAN_ADMIN) {
+        return next(new AppError(403, 'Akses ditolak: job analisis ini milik akun lain.', { id }));
+      }
 
-    return res.json({
-      status: 'success',
-      job,
-    });
+      return res.json({
+        status: 'success',
+        job: job.result ? { ...job, result: sanitasiRekamanPublik(job.result) } : job,
+      });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   /* ---------------------- GET /api/history & /api/results ------------------ */
-  function tanganiDaftarRiwayat(req, res) {
-    const { total, limit, offset, data } = db.queryResults(req.query, req.pengguna);
-    const summary = db.getHistorySummary({}, req.pengguna);
-    res.set('X-Total-Count', String(total));
-    res.json({
-      status: 'success',
-      total,
-      count: data.length,
-      limit,
-      offset,
-      ringkasan: {
-        total: summary.total,
-        rata_rata_skor: summary.rata_rata_skor,
-        tinggi: summary.ringkasan_klasifikasi.Tinggi,
-        sedang: summary.ringkasan_klasifikasi.Sedang,
-        rendah: summary.ringkasan_klasifikasi.Rendah,
-      },
-      data,
-    });
+  async function tanganiDaftarRiwayat(req, res, next) {
+    try {
+      const { total, limit, offset, data } = await db.queryResults(req.query, req.pengguna);
+      const summary = await db.getHistorySummary({}, req.pengguna);
+      res.set('X-Total-Count', String(total));
+      return res.json({
+        status: 'success',
+        total,
+        count: data.length,
+        limit,
+        offset,
+        ringkasan: {
+          total: summary.total,
+          rata_rata_skor: summary.rata_rata_skor,
+          tinggi: summary.ringkasan_klasifikasi.Tinggi,
+          sedang: summary.ringkasan_klasifikasi.Sedang,
+          rendah: summary.ringkasan_klasifikasi.Rendah,
+        },
+        data: data.map(sanitasiRekamanPublik),
+      });
+    } catch (err) {
+      return next(err);
+    }
   }
 
   router.get('/history', wajibLogin, tanganiDaftarRiwayat);
   router.get('/results', wajibLogin, tanganiDaftarRiwayat);
 
   /* --------------------------- GET /api/results/:id ------------------------ */
-  router.get('/results/:id', wajibLogin, (req, res, next) => {
-    const id = String(req.params.id || '').trim();
-    const rekaman = db.findResultById(id);
+  router.get('/results/:id', wajibLogin, async (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const rekaman = await db.findResultById(id);
 
-    if (!rekaman) {
-      return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
+      if (!rekaman) {
+        return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
+      }
+      if (!bolehAksesRekaman(req.pengguna, rekaman)) {
+        return next(new AppError(403, 'Akses ditolak: hasil analisis ini milik akun lain.', { id }));
+      }
+      return res.json(sanitasiRekamanPublik(rekaman));
+    } catch (err) {
+      return next(err);
     }
-    if (!bolehAksesRekaman(req.pengguna, rekaman)) {
-      return next(new AppError(403, 'Akses ditolak: hasil analisis ini milik akun lain.', { id }));
-    }
-    return res.json(rekaman);
   });
 
   /* ------------------------ GET /api/results/:id/text ---------------------- */
-  router.get('/results/:id/text', wajibLogin, (req, res, next) => {
-    const id = String(req.params.id || '').trim();
-    const rekaman = db.findResultById(id);
+  router.get('/results/:id/text', wajibLogin, async (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const rekaman = await db.findResultById(id);
 
-    if (!rekaman) {
-      return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
-    }
-    if (!bolehAksesRekaman(req.pengguna, rekaman)) {
-      return next(new AppError(403, 'Akses ditolak: teks dokumen ini milik akun lain.', { id }));
-    }
+      if (!rekaman) {
+        return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
+      }
+      if (!bolehAksesRekaman(req.pengguna, rekaman)) {
+        return next(new AppError(403, 'Akses ditolak: teks dokumen ini milik akun lain.', { id }));
+      }
 
-    const teksObj = db.findResultTextById(rekaman.id);
-    if (!teksObj || !teksObj.teks_lengkap) {
-      return next(new AppError(404, 'Teks dokumen tidak tersedia untuk hasil analisis ini.'));
-    }
+      const teksObj = await db.findResultTextById(rekaman.id);
+      if (!teksObj || !teksObj.teks_lengkap) {
+        return next(new AppError(404, 'Teks dokumen tidak tersedia untuk hasil analisis ini.'));
+      }
 
-    const tampilSumber = aiConfigService.konfigLlm().tampilSumber;
-    const highlights = [];
-    const seen = new Set();
+      const tampilSumber = (await aiConfigService.konfigLlm()).tampilSumber;
+      const highlights = [];
+      const seen = new Set();
 
-    if (Array.isArray(rekaman.flagged_passages)) {
-      rekaman.flagged_passages.forEach((p, idx) => {
-        const text = String(p?.text || '').trim();
-        if (!text || seen.has(text.toLowerCase())) return;
-        seen.add(text.toLowerCase());
-        highlights.push({
-          id: `fp-${idx}`,
-          text,
-          similarity_percentage: Number(p?.similarity_percentage) || 0,
-          source_reference: tampilSumber ? (p?.source_reference || null) : null,
-          origin: 'flagged',
-        });
-      });
-    }
-
-    const cocokKorpus = rekaman.corpus_similarity?.dokumen_cocok;
-    if (Array.isArray(cocokKorpus)) {
-      cocokKorpus.forEach((doc, dIdx) => {
-        const labelDok = tampilSumber
-          ? `Dokumen Internal: "${doc.judul}" (${doc.dokumen_id})`
-          : 'Dokumen Internal (Sumber Disembunyikan)';
-        (doc.kutipan_cocok || []).forEach((q, qIdx) => {
-          const text = String(q?.text || '').trim();
+      if (Array.isArray(rekaman.flagged_passages)) {
+        rekaman.flagged_passages.forEach((p, idx) => {
+          const text = String(p?.text || '').trim();
           if (!text || seen.has(text.toLowerCase())) return;
           seen.add(text.toLowerCase());
           highlights.push({
-            id: `cp-${dIdx}-${qIdx}`,
+            id: `fp-${idx}`,
             text,
-            similarity_percentage: Number(q?.similarity_percentage) || 0,
-            source_reference: labelDok,
-            tipe: q?.tipe || 'leksikal',
-            origin: 'corpus',
+            similarity_percentage: Number(p?.similarity_percentage) || 0,
+            source_reference: tampilSumber ? (p?.source_reference || null) : null,
+            origin: 'flagged',
           });
         });
-      });
-    }
+      }
 
-    return res.json({
-      status: 'success',
-      id: rekaman.id,
-      teks_lengkap: teksObj.teks_lengkap,
-      teks_penuh_tersedia: teksObj.teks_penuh_tersedia,
-      jumlah_kata: teksObj.jumlah_kata,
-      highlights,
-    });
+      const cocokKorpus = rekaman.corpus_similarity?.dokumen_cocok;
+      if (Array.isArray(cocokKorpus)) {
+        cocokKorpus.forEach((doc, dIdx) => {
+          const labelDok = tampilSumber
+            ? `Dokumen Internal: "${doc.judul}" (${doc.dokumen_id})`
+            : 'Dokumen Internal (Sumber Disembunyikan)';
+          (doc.kutipan_cocok || []).forEach((q, qIdx) => {
+            const text = String(q?.text || '').trim();
+            if (!text || seen.has(text.toLowerCase())) return;
+            seen.add(text.toLowerCase());
+            highlights.push({
+              id: `cp-${dIdx}-${qIdx}`,
+              text,
+              similarity_percentage: Number(q?.similarity_percentage) || 0,
+              source_reference: labelDok,
+              tipe: q?.tipe || 'leksikal',
+              origin: 'corpus',
+            });
+          });
+        });
+      }
+
+      return res.json({
+        status: 'success',
+        id: rekaman.id,
+        teks_lengkap: teksObj.teks_lengkap,
+        teks_penuh_tersedia: teksObj.teks_penuh_tersedia,
+        jumlah_kata: teksObj.jumlah_kata,
+        highlights,
+      });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   /* ------------------------ GET /api/results/:id/file ---------------------- */
-  router.get('/results/:id/file', wajibLogin, (req, res, next) => {
-    const id = String(req.params.id || '').trim();
-    const rekaman = db.findResultById(id);
+  router.get('/results/:id/file', wajibLogin, async (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const rekaman = await db.findResultById(id);
 
-    if (!rekaman) {
-      return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
-    }
-    if (!bolehAksesRekaman(req.pengguna, rekaman)) {
-      return next(new AppError(403, 'Akses ditolak: berkas ini milik akun lain.', { id }));
-    }
+      if (!rekaman) {
+        return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
+      }
+      if (!bolehAksesRekaman(req.pengguna, rekaman)) {
+        return next(new AppError(403, 'Akses ditolak: berkas ini milik akun lain.', { id }));
+      }
 
-    const namaTersimpan = rekaman.berkas && rekaman.berkas.nama_tersimpan
-      ? path.basename(rekaman.berkas.nama_tersimpan)
-      : '';
-    if (!namaTersimpan) {
-      return next(new AppError(404, 'Metadata berkas dokumen tidak tersedia.'));
-    }
+      const namaTersimpan = rekaman.berkas && rekaman.berkas.nama_tersimpan
+        ? path.basename(rekaman.berkas.nama_tersimpan)
+        : '';
+      if (!namaTersimpan) {
+        return next(new AppError(404, 'Metadata berkas dokumen tidak tersedia.'));
+      }
 
-    const jalur = path.join(config.UPLOAD_DIR, namaTersimpan);
-    if (!fs.existsSync(jalur)) {
+      const namaAsli = (rekaman.berkas && rekaman.berkas.nama_asli) || namaTersimpan;
+      const jalur = path.join(config.UPLOAD_DIR, namaTersimpan);
+      if (fs.existsSync(jalur)) {
+        return res.download(jalur, namaAsli);
+      }
+
+      const blob = typeof db.getFileBlob === 'function'
+        ? await db.getFileBlob('document', namaTersimpan)
+        : null;
+      if (blob && blob.konten) {
+        res.type(blob.mime_type || rekaman.berkas.mime_type || 'application/octet-stream');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${encodeURIComponent(namaAsli)}"`,
+        );
+        return res.send(blob.konten);
+      }
+
       return next(new AppError(404, 'Berkas fisik tidak ditemukan di penyimpanan server.'));
+    } catch (err) {
+      return next(err);
     }
-
-    const namaAsli = (rekaman.berkas && rekaman.berkas.nama_asli) || namaTersimpan;
-    return res.download(jalur, namaAsli);
   });
 
   /* -------------------------- DELETE /api/results/:id ---------------------- */
-  router.delete('/results/:id', wajibLogin, (req, res, next) => {
-    const id = String(req.params.id || '').trim();
-    const rekaman = db.findResultById(id);
+  router.delete('/results/:id', wajibLogin, async (req, res, next) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const rekaman = await db.findResultById(id);
 
-    if (!rekaman) {
-      return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
-    }
-    if (!bolehAksesRekaman(req.pengguna, rekaman)) {
-      return next(new AppError(403, 'Akses ditolak: hasil analisis ini milik akun lain.', { id }));
-    }
+      if (!rekaman) {
+        return next(new AppError(404, `Hasil analisis dengan id "${id}" tidak ditemukan.`));
+      }
+      if (!bolehAksesRekaman(req.pengguna, rekaman)) {
+        return next(new AppError(403, 'Akses ditolak: hasil analisis ini milik akun lain.', { id }));
+      }
 
-    const dihapus = db.deleteResultById(rekaman.id);
-    if (corpusSimilarityService && typeof corpusSimilarityService.invalidateCache === 'function') {
-      corpusSimilarityService.invalidateCache(rekaman.id);
-    }
-    if (dihapus && dihapus.berkas && dihapus.berkas.nama_tersimpan) {
-      const jalur = path.join(config.UPLOAD_DIR, dihapus.berkas.nama_tersimpan);
-      fs.promises.unlink(jalur).catch(() => { /* berkas sudah tidak ada */ });
-    }
+      const dihapus = await db.deleteResultById(rekaman.id);
+      if (corpusSimilarityService && typeof corpusSimilarityService.invalidateCache === 'function') {
+        corpusSimilarityService.invalidateCache(rekaman.id);
+      }
+      if (dihapus && dihapus.berkas && dihapus.berkas.nama_tersimpan) {
+        const namaFile = path.basename(dihapus.berkas.nama_tersimpan);
+        const jalur = path.join(config.UPLOAD_DIR, namaFile);
+        fs.promises.unlink(jalur).catch(() => { /* berkas sudah tidak ada */ });
+        if (typeof db.deleteFileBlob === 'function') {
+          await db.deleteFileBlob('document', namaFile);
+        }
+      }
 
-    return res.json({ status: 'success', message: `Hasil analisis ${id} dihapus.`, id: rekaman.id });
+      return res.json({ status: 'success', message: `Hasil analisis ${id} dihapus.`, id: rekaman.id });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   return router;

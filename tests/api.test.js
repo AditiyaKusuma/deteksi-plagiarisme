@@ -234,11 +234,13 @@ describe('Aplikasi Deteksi Plagiarisme — API & Security Integration Tests', ()
     assert.ok(up.json.id.startsWith('PLG-'));
     assert.equal(up.json.teks_dokumen.format, 'pdf');
     assert.ok(up.json.teks_dokumen.jumlah_kata >= 10);
-    assert.equal(up.json.classification_level, 'Sedang'); // skor 28, ambang sedang=20
+    assert.equal(up.json.overall_similarity_score, 0);
+    assert.equal(up.json.classification_level, 'Rendah');
+    assert.deepEqual(up.json.flagged_passages, []);
     createdResultId = up.json.id;
 
     // Filter /api/history untuk non-admin (bug fix: q dan klasifikasi harus bekerja!)
-    const histMatch = await fetchJson(`${baseUrl}/api/history?klasifikasi=Sedang&q=Akademik`, {
+    const histMatch = await fetchJson(`${baseUrl}/api/history?klasifikasi=Rendah&q=Akademik`, {
       headers: { Authorization: `Bearer ${mhsAToken}` },
     });
     assert.equal(histMatch.status, 200);
@@ -2465,6 +2467,160 @@ describe('Pratinjau Teks (/api/results/:id/text), Paket & Rekening Admin, serta 
     } finally {
       await stopServer(started2.server);
       instance2.cleanup();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Perbaikan Menyeluruh 10 Bug QA (Korpus Self-Match, File Blobs, Batas Vercel 4 MB, Sanitasi Error & Format .doc)', () => {
+  it('Unggah ulang dokumen identik oleh akun sama tidak memicu false positive korpus, tanpa mock, dan unduh file fallback ke DB blob', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-qa10-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      AUTH_SECRET: 'qa10-secret-key-test',
+      LLM_API_KEY: '',
+      LLM_FALLBACK_SIMULASI: 'true',
+      RATE_LIMIT_DISABLED: 'true',
+    });
+    const started = await startServer(instance.app);
+    try {
+      const loginRes = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const token = loginRes.json.token;
+
+      const teks = [
+        'Proposal Tugas Akhir',
+        'Bab I Pendahuluan',
+        'Sistem Deteksi Plagiarisme Dokumen Akademik Menggunakan Kecerdasan Buatan.',
+        'Bab II Tinjauan Pustaka',
+        'Bab III Metodologi',
+        'Daftar Pustaka',
+      ].join('\n');
+      const pdfBuf = buatPdfMinimal(teks);
+
+      const uploadOnce = async () => {
+        const fd = new FormData();
+        fd.append('judul', 'Proposal Deteksi Plagiarisme Akademik');
+        fd.append('jenis_dokumen', 'proposal');
+        fd.append('file', new Blob([pdfBuf], { type: 'application/pdf' }), 'proposal-qa.pdf');
+        return fetchJson(`${started.baseUrl}/api/upload`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: fd,
+        });
+      };
+
+      const up1 = await uploadOnce();
+      assert.equal(up1.status, 201);
+      assert.equal(up1.json.overall_similarity_score, 0);
+      assert.deepEqual(up1.json.flagged_passages, []);
+      assert.equal(up1.json.structure_analysis['Bab I Pendahuluan'], true);
+      assert.equal(up1.json.structure_analysis['Daftar Pustaka'], true);
+      assert.equal(up1.json.llm.endpoint_host, undefined);
+
+      // Unggah kedua dokumen identik oleh akun yang sama -> revisi_sendiri dengan is_same_user: true, skor_korpus: 0!
+      const up2 = await uploadOnce();
+      assert.equal(up2.status, 201);
+      assert.equal(up2.json.overall_similarity_score, 0);
+      assert.equal(up2.json.corpus_similarity.skor_korpus, 0);
+      assert.equal(up2.json.corpus_similarity.dinaikkan_oleh_korpus, false);
+      assert.equal(up2.json.corpus_similarity.revisi_sendiri.length, 1);
+      assert.equal(up2.json.corpus_similarity.revisi_sendiri[0].is_same_user, true);
+
+      // Hapus file fisik di disk (simulasi lintas-instance serverless) -> GET /file harus tetap sukses dari file_blobs!
+      const storedName = up1.json.berkas.nama_tersimpan;
+      const diskPath = path.join(instance.config.UPLOAD_DIR, storedName);
+      if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath);
+      assert.equal(fs.existsSync(diskPath), false);
+
+      const dl = await fetch(`${started.baseUrl}/api/results/${encodeURIComponent(up1.json.id)}/file`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(dl.status, 200);
+      const dlBuf = Buffer.from(await dl.arrayBuffer());
+      assert.equal(dlBuf.subarray(0, 5).toString('ascii'), '%PDF-');
+
+      // Format .doc ditolak dengan pesan panduan .docx / PDF
+      const fdDoc = new FormData();
+      fdDoc.append('judul', 'Dokumen Format Lama Word 97');
+      fdDoc.append('jenis_dokumen', 'proposal');
+      fdDoc.append('file', new Blob([Buffer.from('dummy doc content')], { type: 'application/msword' }), 'lama.doc');
+      const docRes = await fetchJson(`${started.baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: fdDoc,
+      });
+      assert.equal(docRes.status, 400);
+      assert.match(docRes.json.message, /\.docx/i);
+    } finally {
+      await stopServer(started.server);
+      instance.cleanup();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Mode Vercel menyelaraskan batas 4 MB pada /health, /plans, /subscription/me dan sanitasi error LLM (tanpa bocorkan 127.0.0.1)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ippl-qa10-vercel-'));
+    const instance = createApp({
+      DATA_DIR: tmpDir,
+      VERCEL: '1',
+      AUTH_SECRET: 'qa10-vercel-secret',
+      LLM_API_KEY: 'sk-test-12345678',
+      LLM_BASE_URL: 'http://127.0.0.1:20128/v1',
+      LLM_FALLBACK_SIMULASI: 'false',
+      RATE_LIMIT_DISABLED: 'true',
+    });
+    const started = await startServer(instance.app);
+    try {
+      const healthRes = await fetchJson(`${started.baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.json.is_vercel, true);
+      assert.equal(healthRes.json.maks_ukuran_mb, 4);
+      assert.equal(healthRes.json.pembayaran.free_maks_mb, 4);
+      assert.equal(healthRes.json.pembayaran.premium_maks_mb, 4);
+      assert.equal(healthRes.json.llm.dikonfigurasi, false); // loopback ditolak di Vercel
+      assert.equal(healthRes.json.llm.base_url_host, undefined); // host internal tidak terekspos
+
+      const plansRes = await fetchJson(`${started.baseUrl}/api/plans`);
+      assert.equal(plansRes.status, 200);
+      assert.ok(plansRes.json.plans.every((p) => p.maks_ukuran_mb === 4));
+
+      const loginRes = await fetchJson(`${started.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'aditiya@example.com', password: 'aditiya123' }),
+      });
+      const token = loginRes.json.token;
+
+      const subRes = await fetchJson(`${started.baseUrl}/api/subscription/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(subRes.status, 200);
+      assert.equal(subRes.json.subscription.maks_ukuran_mb, 4);
+
+      // Unggah dokumen saat LLM loopback di Vercel -> error 503 aman tanpa menyebut 127.0.0.1 atau 20128
+      const pdfBuf = buatPdfMinimal(
+        'Proposal Tugas Akhir Aplikasi Deteksi Plagiarisme Berbasis Kecerdasan Buatan untuk Mahasiswa Informatika.',
+      );
+      const fd = new FormData();
+      fd.append('judul', 'Uji Sanitasi Error LLM Cloud');
+      fd.append('jenis_dokumen', 'proposal');
+      fd.append('file', new Blob([pdfBuf], { type: 'application/pdf' }), 'uji-sanitasi.pdf');
+      const upErr = await fetchJson(`${started.baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: fd,
+      });
+      assert.equal(upErr.status, 503);
+      assert.equal(JSON.stringify(upErr.json).includes('127.0.0.1'), false);
+      assert.equal(JSON.stringify(upErr.json).includes('20128'), false);
+    } finally {
+      await stopServer(started.server);
+      instance.cleanup();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

@@ -516,37 +516,37 @@ describe('WB-04: White Box — Konfigurasi AI & Klasifikasi Skor (backend/servic
   const config = loadConfig({ LLM_API_KEY: '', LLM_PROVIDER: 'openai', LLM_MODEL_NAME: 'gpt-4o-mini' });
   const aiSvc = createAiConfigService({ config, db: mockDb });
 
-  it('WB-04.1: klasifikasiIndikasi menguji tepat di batas dan semua 3 cabang (Rendah, Sedang, Tinggi)', () => {
+  it('WB-04.1: klasifikasiIndikasi menguji tepat di batas dan semua 3 cabang (Rendah, Sedang, Tinggi)', async () => {
     savedConfig = null; // default ambangSedang=20, ambangTinggi=50
-    assert.equal(aiSvc.klasifikasiIndikasi(0), 'Rendah');
-    assert.equal(aiSvc.klasifikasiIndikasi(19), 'Rendah');
-    assert.equal(aiSvc.klasifikasiIndikasi(20), 'Sedang');
-    assert.equal(aiSvc.klasifikasiIndikasi(49), 'Sedang');
-    assert.equal(aiSvc.klasifikasiIndikasi(50), 'Tinggi');
-    assert.equal(aiSvc.klasifikasiIndikasi(100), 'Tinggi');
+    assert.equal(await aiSvc.klasifikasiIndikasi(0), 'Rendah');
+    assert.equal(await aiSvc.klasifikasiIndikasi(19), 'Rendah');
+    assert.equal(await aiSvc.klasifikasiIndikasi(20), 'Sedang');
+    assert.equal(await aiSvc.klasifikasiIndikasi(49), 'Sedang');
+    assert.equal(await aiSvc.klasifikasiIndikasi(50), 'Tinggi');
+    assert.equal(await aiSvc.klasifikasiIndikasi(100), 'Tinggi');
   });
 
-  it('WB-04.2: updateKonfigAi menguji semua cabang validasi error dan penyimpanan valid', () => {
+  it('WB-04.2: updateKonfigAi menguji semua cabang validasi error dan penyimpanan valid', async () => {
     savedConfig = null;
     // Penyedia tidak valid
-    assert.throws(() => aiSvc.updateKonfigAi({ penyedia: 'tidak-ada' }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ penyedia: 'tidak-ada' }, 'admin@example.com'), AppError);
     // Model terlalu pendek (< 2) dan terlalu panjang (> 80)
-    assert.throws(() => aiSvc.updateKonfigAi({ model: 'a' }, 'admin@example.com'), AppError);
-    assert.throws(() => aiSvc.updateKonfigAi({ model: 'x'.repeat(81) }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ model: 'a' }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ model: 'x'.repeat(81) }, 'admin@example.com'), AppError);
     // Endpoint bukan http/https
-    assert.throws(() => aiSvc.updateKonfigAi({ endpoint: 'ftp://contoh.com' }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ endpoint: 'ftp://contoh.com' }, 'admin@example.com'), AppError);
     // API key < 8 karakter
-    assert.throws(() => aiSvc.updateKonfigAi({ apiKey: '1234567' }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ apiKey: '1234567' }, 'admin@example.com'), AppError);
     // Aktif tanpa API key untuk non-ollama
-    assert.throws(() => aiSvc.updateKonfigAi({ aktif: true, penyedia: 'openai' }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ aktif: true, penyedia: 'openai' }, 'admin@example.com'), AppError);
     // Angka bukan numerik & di luar rentang
-    assert.throws(() => aiSvc.updateKonfigAi({ suhu: 'panas' }, 'admin@example.com'), AppError);
-    assert.throws(() => aiSvc.updateKonfigAi({ suhu: 1.5 }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ suhu: 'panas' }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ suhu: 1.5 }, 'admin@example.com'), AppError);
     // ambangTinggi <= ambangSedang
-    assert.throws(() => aiSvc.updateKonfigAi({ ambangSedang: 40, ambangTinggi: 40 }, 'admin@example.com'), AppError);
+    await assert.rejects(() => aiSvc.updateKonfigAi({ ambangSedang: 40, ambangTinggi: 40 }, 'admin@example.com'), AppError);
 
-    // Penyimpanan valid dengan Ollama tanpa API key -> diizinkan
-    const resOllama = aiSvc.updateKonfigAi({
+    // Penyimpanan valid dengan Ollama tanpa API key -> diizinkan (pada non-Vercel)
+    const resOllama = await aiSvc.updateKonfigAi({
       aktif: true,
       penyedia: 'ollama',
       model: 'llama3.1',
@@ -556,29 +556,29 @@ describe('WB-04: White Box — Konfigurasi AI & Klasifikasi Skor (backend/servic
     }, 'admin@example.com');
     assert.equal(resOllama.aktif, true);
     assert.equal(resOllama.endpoint, 'http://localhost:11434/v1');
-    assert.equal(aiSvc.llmSiap(), true);
-    assert.equal(aiSvc.hostLLM(), 'localhost:11434');
-    assert.equal(aiSvc.klasifikasiIndikasi(24), 'Rendah');
-    assert.equal(aiSvc.klasifikasiIndikasi(25), 'Sedang');
-    assert.equal(aiSvc.klasifikasiIndikasi(60), 'Tinggi');
+    assert.equal(await aiSvc.llmSiap(), true);
+    assert.equal(await aiSvc.hostLLM(), 'localhost:11434');
+    assert.equal(await aiSvc.klasifikasiIndikasi(24), 'Rendah');
+    assert.equal(await aiSvc.klasifikasiIndikasi(25), 'Sedang');
+    assert.equal(await aiSvc.klasifikasiIndikasi(60), 'Tinggi');
 
     // Simpan Gemini dengan API key valid, lalu update dengan masked key (tidak menimpa) dan null (hapus)
-    const resGemini = aiSvc.updateKonfigAi({
+    const resGemini = await aiSvc.updateKonfigAi({
       aktif: true,
       penyedia: 'gemini',
       apiKey: 'AIzaSyTestKey12345',
     }, 'admin@example.com');
     assert.equal(resGemini.apiKey, '********2345');
-    assert.equal(aiSvc.penyediaEfektif(), 'gemini');
+    assert.equal(await aiSvc.penyediaEfektif(), 'gemini');
 
-    aiSvc.updateKonfigAi({ apiKey: '********2345' }, 'admin@example.com');
+    await aiSvc.updateKonfigAi({ apiKey: '********2345' }, 'admin@example.com');
     assert.equal(savedConfig.apiKey, 'AIzaSyTestKey12345');
 
-    aiSvc.updateKonfigAi({ aktif: false, apiKey: null }, 'admin@example.com');
+    await aiSvc.updateKonfigAi({ aktif: false, apiKey: null }, 'admin@example.com');
     assert.equal(savedConfig.apiKey, '');
   });
 
-  it('WB-04.3: batas timeout LLM (5-120 detik / 1000-120000 ms) tidak dipotong paksa pada 30000 ms', () => {
+  it('WB-04.3: batas timeout LLM (5-120 detik / 1000-120000 ms) tidak dipotong paksa pada 30000 ms', async () => {
     // Validasi loadConfig LLM_TIMEOUT_MS
     assert.equal(loadConfig({ LLM_TIMEOUT_MS: '' }).LLM_TIMEOUT_MS, 60000);
     assert.equal(loadConfig({ LLM_TIMEOUT_MS: '500' }).LLM_TIMEOUT_MS, 1000);
@@ -591,20 +591,20 @@ describe('WB-04: White Box — Konfigurasi AI & Klasifikasi Skor (backend/servic
     const cfg90 = loadConfig({ LLM_TIMEOUT_MS: '90000' });
     const ai90 = createAiConfigService({ config: cfg90, db: mockDb });
     assert.equal(ai90.konfigAiBawaan().timeout, 90);
-    assert.equal(ai90.konfigLlm().timeoutDetik, 90);
-    assert.equal(ai90.konfigLlm().timeoutMs, 90000);
+    assert.equal((await ai90.konfigLlm()).timeoutDetik, 90);
+    assert.equal((await ai90.konfigLlm()).timeoutMs, 90000);
 
-    aiSvc.updateKonfigAi({ timeout: 75 }, 'admin@example.com');
-    assert.equal(aiSvc.konfigLlm().timeoutDetik, 75);
-    assert.equal(aiSvc.konfigLlm().timeoutMs, 75000);
+    await aiSvc.updateKonfigAi({ timeout: 75 }, 'admin@example.com');
+    assert.equal((await aiSvc.konfigLlm()).timeoutDetik, 75);
+    assert.equal((await aiSvc.konfigLlm()).timeoutMs, 75000);
 
-    aiSvc.updateKonfigAi({ timeout: 120 }, 'admin@example.com');
-    assert.equal(aiSvc.konfigLlm().timeoutDetik, 120);
-    assert.equal(aiSvc.konfigLlm().timeoutMs, 120000);
+    await aiSvc.updateKonfigAi({ timeout: 120 }, 'admin@example.com');
+    assert.equal((await aiSvc.konfigLlm()).timeoutDetik, 120);
+    assert.equal((await aiSvc.konfigLlm()).timeoutMs, 120000);
 
-    aiSvc.updateKonfigAi({ timeout: 5 }, 'admin@example.com');
-    assert.equal(aiSvc.konfigLlm().timeoutDetik, 5);
-    assert.equal(aiSvc.konfigLlm().timeoutMs, 5000);
+    await aiSvc.updateKonfigAi({ timeout: 5 }, 'admin@example.com');
+    assert.equal((await aiSvc.konfigLlm()).timeoutDetik, 5);
+    assert.equal((await aiSvc.konfigLlm()).timeoutMs, 5000);
   });
 });
 
@@ -778,7 +778,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     });
 
     // Cabang gross_amount tidak cocok -> AppError 400
-    assert.throws(() => paymentSvc.handleMidtransWebhook({
+    await assert.rejects(() => paymentSvc.handleMidtransWebhook({
       order_id: tx.id,
       status_code: '200',
       gross_amount: '99999.00',
@@ -787,7 +787,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     }), (err) => err instanceof AppError && err.statusCode === 400);
 
     // Cabang capture + fraud_status challenge -> tetap pending
-    const resChallenge = paymentSvc.handleMidtransWebhook({
+    const resChallenge = await paymentSvc.handleMidtransWebhook({
       order_id: tx.id,
       status_code: '200',
       gross_amount: '25000.00',
@@ -798,7 +798,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     assert.equal(resChallenge.transaction.status, STATUS_TX.PENDING);
 
     // Cabang expire -> expired
-    const resExpire = paymentSvc.handleMidtransWebhook({
+    const resExpire = await paymentSvc.handleMidtransWebhook({
       order_id: tx.id,
       status_code: '200',
       gross_amount: '25000.00',
@@ -808,7 +808,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     assert.equal(resExpire.transaction.status, STATUS_TX.EXPIRED);
 
     // Cabang deny -> rejected
-    const resDeny = paymentSvc.handleMidtransWebhook({
+    const resDeny = await paymentSvc.handleMidtransWebhook({
       order_id: tx.id,
       status_code: '200',
       gross_amount: '25000.00',
@@ -818,7 +818,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     assert.equal(resDeny.transaction.status, STATUS_TX.REJECTED);
 
     // Cabang cancel -> cancelled
-    const resCancel = paymentSvc.handleMidtransWebhook({
+    const resCancel = await paymentSvc.handleMidtransWebhook({
       order_id: tx.id,
       status_code: '200',
       gross_amount: '25000.00',
@@ -828,7 +828,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     assert.equal(resCancel.transaction.status, STATUS_TX.CANCELLED);
 
     // Cabang settlement -> paid + aktifkan Premium
-    const resPaid = paymentSvc.handleMidtransWebhook({
+    const resPaid = await paymentSvc.handleMidtransWebhook({
       order_id: tx.id,
       status_code: '200',
       gross_amount: '25000.00',
@@ -842,7 +842,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     assert.equal(paymentSvc.isUserPremium(resPaid.user), true);
 
     // Cabang idempotent: webhook settlement kedua tidak memperpanjang ulang
-    const resIdem = paymentSvc.handleMidtransWebhook({
+    const resIdem = await paymentSvc.handleMidtransWebhook({
       order_id: tx.id,
       status_code: '200',
       gross_amount: '25000.00',
@@ -890,43 +890,43 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     assert.equal(paymentSvc.verifyTransactionProof(`${proof}tampered`), null);
   });
 
-  it('WB-06.4: adminUpdateUserSubscription & getSubscriptionStatus (Gratis, kuota habis, Premium, Admin)', () => {
+  it('WB-06.4: adminUpdateUserSubscription & getSubscriptionStatus (Gratis, kuota habis, Premium, Admin)', async () => {
     const admin = { email: 'admin@example.com', peran: config.PERAN_ADMIN };
 
     // Target tidak ditemukan -> 404
-    assert.throws(
+    await assert.rejects(
       () => paymentSvc.adminUpdateUserSubscription(admin, 'USR-TIDAK-ADA', { paket: 'Premium' }),
       (err) => err instanceof AppError && err.statusCode === 404,
     );
     // Paket invalid -> 400
-    assert.throws(
+    await assert.rejects(
       () => paymentSvc.adminUpdateUserSubscription(admin, mhsUser.id, { paket: 'Enterprise' }),
       (err) => err instanceof AppError && err.statusCode === 400,
     );
 
     // Reset ke Gratis
-    const uGratis = paymentSvc.adminUpdateUserSubscription(admin, mhsUser.id, { paket: 'Gratis' });
+    const uGratis = await paymentSvc.adminUpdateUserSubscription(admin, mhsUser.id, { paket: 'Gratis' });
     assert.equal(uGratis.paket, 'Gratis');
-    const stGratis = paymentSvc.getSubscriptionStatus(uGratis);
+    const stGratis = await paymentSvc.getSubscriptionStatus(uGratis);
     assert.equal(stGratis.unlimited, false);
     assert.equal(stGratis.kuota_bulanan, 3);
     assert.equal(stGratis.kuota_habis, false);
 
     // Aktifkan Premium 30 hari, lalu perpanjang 10 hari (harus terakumulasi)
-    const uPrem1 = paymentSvc.adminUpdateUserSubscription(admin, mhsUser.id, { paket: 'Premium', durasi_hari: 30 });
-    const uPrem2 = paymentSvc.adminUpdateUserSubscription(admin, mhsUser.id, { paket: 'Premium', durasi_hari: 10 });
+    const uPrem1 = await paymentSvc.adminUpdateUserSubscription(admin, mhsUser.id, { paket: 'Premium', durasi_hari: 30 });
+    const uPrem2 = await paymentSvc.adminUpdateUserSubscription(admin, mhsUser.id, { paket: 'Premium', durasi_hari: 10 });
     const diffHari = Math.round(
       (new Date(uPrem2.premium_berakhir).getTime() - new Date(uPrem1.premium_berakhir).getTime())
       / (24 * 3600 * 1000),
     );
     assert.equal(diffHari, 10);
 
-    const stPrem = paymentSvc.getSubscriptionStatus(uPrem2);
+    const stPrem = await paymentSvc.getSubscriptionStatus(uPrem2);
     assert.equal(stPrem.is_premium, true);
     assert.equal(stPrem.unlimited, true);
     assert.ok(stPrem.sisa_hari >= 39);
 
-    const stAdmin = paymentSvc.getSubscriptionStatus({ id: 'USR-ADM', peran: config.PERAN_ADMIN, paket: 'Gratis' });
+    const stAdmin = await paymentSvc.getSubscriptionStatus({ id: 'USR-ADM', peran: config.PERAN_ADMIN, paket: 'Gratis' });
     assert.equal(stAdmin.is_admin, true);
     assert.equal(stAdmin.unlimited, true);
   });
@@ -986,7 +986,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
       updated_at: sekarangIso,
     });
 
-    const jumlahExpired = paymentSvc.expireOverdueTransactions({ userId: mhsUser.id });
+    const jumlahExpired = await paymentSvc.expireOverdueTransactions({ userId: mhsUser.id });
     assert.equal(jumlahExpired, 1);
     assert.equal(db.findTransactionById(txOverdue.id).status, STATUS_TX.EXPIRED);
     assert.equal(db.findTransactionById(txWaiting.id).status, STATUS_TX.WAITING_VERIFICATION);
@@ -1006,14 +1006,14 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
       created_at: lampau,
       updated_at: lampau,
     });
-    assert.throws(
+    await assert.rejects(
       () => paymentSvc.uploadManualProof(mhsUser, txOverdue2.id, { size: 16, originalname: 'a.png', path: '' }, ''),
       (err) => err instanceof AppError && err.statusCode === 400 && err.detail?.code === 'TRANSACTION_EXPIRED',
     );
     assert.equal(db.findTransactionById(txOverdue2.id).status, STATUS_TX.EXPIRED);
 
     // 5. Admin approve transaksi expired -> AppError 400 TRANSACTION_EXPIRED
-    assert.throws(
+    await assert.rejects(
       () => paymentSvc.verifyManualTransaction(admin, txOverdue2.id, { aksi: 'approve' }),
       (err) => err instanceof AppError && err.statusCode === 400 && err.detail?.code === 'TRANSACTION_EXPIRED',
     );
@@ -1025,7 +1025,7 @@ describe('WB-06: White Box — Logika Langganan & Pembayaran (backend/services/p
     );
 
     // 7. Setelah txFuture dibatalkan, checkout baru untuk premium_semester diizinkan
-    paymentSvc.cancelTransaction(mhsUser, txFuture.id);
+    await paymentSvc.cancelTransaction(mhsUser, txFuture.id);
     const coBaru = await paymentSvc.createCheckout(mhsUser, { paket_kode: 'premium_semester', metode: 'manual' });
     assert.equal(coBaru.transaction.status, STATUS_TX.PENDING);
   });
@@ -1044,7 +1044,7 @@ describe('WB-07: White Box — Middleware Auth & Rate Limiter', () => {
     assert.equal(ambilTokenPermintaan(fakeReq({})), '');
   });
 
-  it('WB-07.2: wajibLogin & wajibAdmin menempuh semua cabang penolakan dan penerimaan', () => {
+  it('WB-07.2: wajibLogin & wajibAdmin menempuh semua cabang penolakan dan penerimaan', async () => {
     const cfg = loadConfig({ AUTH_SECRET: 'wb-auth-secret' });
     const tokenService = security.createTokenService(cfg);
     const activeUser = { id: 'USR-A', nama: 'Aktif', email: 'a@example.com', peran: 'Mahasiswa', status: 'Aktif' };
@@ -1058,38 +1058,38 @@ describe('WB-07: White Box — Middleware Auth & Rate Limiter', () => {
     };
 
     const { wajibLogin, wajibAdmin } = createAuthMiddleware({ config: cfg, db: mockDb, tokenService });
-    const runMw = (mw, req) => {
+    const runMw = async (mw, req) => {
       let calledErr = null;
       let calledNext = false;
-      mw(req, {}, (err) => { calledNext = true; calledErr = err || null; });
+      await mw(req, {}, (err) => { calledNext = true; calledErr = err || null; });
       return { calledNext, calledErr };
     };
     const mkReq = (tok) => ({ get: (h) => (h.toLowerCase() === 'authorization' && tok ? `Bearer ${tok}` : '') });
 
     // 1. Tanpa token -> 401
-    assert.equal(runMw(wajibLogin, mkReq('')).calledErr.statusCode, 401);
+    assert.equal((await runMw(wajibLogin, mkReq(''))).calledErr.statusCode, 401);
 
     // 2. Token valid milik user aktif -> lulus
     const { token: tokAktif } = tokenService.buatTokenSesi(activeUser);
     const reqAktif = mkReq(tokAktif);
-    assert.equal(runMw(wajibLogin, reqAktif).calledErr, null);
+    assert.equal((await runMw(wajibLogin, reqAktif)).calledErr, null);
     assert.equal(reqAktif.pengguna.id, 'USR-A');
 
     // 3. Token sudah di-revoke -> 401
     revoked.add(security.hashToken(tokAktif));
-    assert.equal(runMw(wajibLogin, mkReq(tokAktif)).calledErr.statusCode, 401);
+    assert.equal((await runMw(wajibLogin, mkReq(tokAktif))).calledErr.statusCode, 401);
 
     // 4. User nonaktif -> 403
     const { token: tokNonaktif } = tokenService.buatTokenSesi(inactiveUser);
-    assert.equal(runMw(wajibLogin, mkReq(tokNonaktif)).calledErr.statusCode, 403);
+    assert.equal((await runMw(wajibLogin, mkReq(tokNonaktif))).calledErr.statusCode, 403);
 
     // 5. User sudah dihapus dari DB -> 401
     const { token: tokDeleted } = tokenService.buatTokenSesi({ id: 'USR-GONE', nama: 'G', email: 'g@e.com', peran: 'Mahasiswa' });
-    assert.equal(runMw(wajibLogin, mkReq(tokDeleted)).calledErr.statusCode, 401);
+    assert.equal((await runMw(wajibLogin, mkReq(tokDeleted))).calledErr.statusCode, 401);
 
     // 6. wajibAdmin: Mahasiswa -> 403, Administrator -> lulus
-    assert.equal(runMw(wajibAdmin, { pengguna: activeUser }).calledErr.statusCode, 403);
-    assert.equal(runMw(wajibAdmin, { pengguna: { peran: cfg.PERAN_ADMIN } }).calledErr, null);
+    assert.equal((await runMw(wajibAdmin, { pengguna: activeUser })).calledErr.statusCode, 403);
+    assert.equal((await runMw(wajibAdmin, { pengguna: { peran: cfg.PERAN_ADMIN } })).calledErr, null);
   });
 
   it('WB-07.3: createRateLimiter menguji mode disabled, batas tepat max, melebihi max (429), dan reset', () => {
@@ -1516,5 +1516,116 @@ describe('WB-10: White Box — SQLite queryResults, Agregasi & Pagination (backe
     assert.equal(usersPage.total, 2); // 2 seeded accounts
     assert.equal(usersPage.data.length, 1);
     assert.equal(usersPage.ringkasan.total_dokumen, 3);
+  });
+});
+
+/* ============================================================================
+ * WB-11: White Box Testing — Perbaikan 10 Bug QA
+ * ========================================================================== */
+describe('WB-11: White Box — Korpus is_same_user, Anti-Mock LLM, Anti-Loopback Vercel & Batas 4 MB', () => {
+  it('WB-11.1: corpusSimilarity menandai is_same_user saat user_id ATAU user_email cocok, dan mengecualikan excludeDokumenId', () => {
+    const teksSama = 'Penelitian ini mengembangkan sistem deteksi plagiarisme proposal dan laporan tugas akhir menggunakan kecerdasan buatan.';
+    const mockDb = {
+      getCorpusVersion: () => 1,
+      listCorpusDocuments: () => [
+        {
+          dokumen_id: 'PLG-SELF-ID',
+          user_id: 'USR-OLD-1',
+          user_email: 'Budi@Example.com',
+          judul: 'Revisi Lama Milik Email Sama',
+          jenis_dokumen: 'Proposal Tugas Akhir',
+          created_at: '2026-12-01T00:00:00Z',
+          teks_lengkap: teksSama,
+        },
+        {
+          dokumen_id: 'PLG-CURRENT',
+          user_id: 'USR-LAIN',
+          user_email: 'lain@example.com',
+          judul: 'Dokumen Saat Ini',
+          jenis_dokumen: 'Proposal Tugas Akhir',
+          created_at: '2026-12-09T00:00:00Z',
+          teks_lengkap: teksSama,
+        },
+      ],
+    };
+
+    const corpusSvc = createCorpusSimilarityService({ db: mockDb });
+    const res = corpusSvc.analisisKemiripanKorpus({
+      teks: teksSama,
+      userId: 'USR-NEW-2', // ID berbeda (mis. setelah re-register / beda instance), tapi email sama!
+      userEmail: 'budi@example.com',
+      excludeDokumenId: 'PLG-CURRENT',
+    });
+
+    assert.equal(res.skor_korpus, 0);
+    assert.equal(res.jumlah_dokumen_cocok, 0);
+    assert.equal(res.revisi_sendiri.length, 1);
+    assert.equal(res.revisi_sendiri[0].dokumen_id, 'PLG-SELF-ID');
+    assert.equal(res.revisi_sendiri[0].is_same_user, true);
+  });
+
+  it('WB-11.2: llmService fallback tidak memuat kutipan mock dan error koneksi tidak membocorkan 127.0.0.1', async () => {
+    const cfg = loadConfig({
+      LLM_API_KEY: 'sk-test-12345678',
+      LLM_BASE_URL: 'http://127.0.0.1:1/v1',
+      LLM_TIMEOUT_MS: '1000',
+      LLM_FALLBACK_SIMULASI: 'false',
+    });
+    const mockDb = { getAiConfig: () => null, hasAiConfig: () => false, saveAiConfig: () => true };
+    const aiSvc = createAiConfigService({ config: cfg, db: mockDb });
+    const llmSvc = createLlmService({
+      config: cfg,
+      aiConfigService: aiSvc,
+      extractorService: { ringkasEkstraksi: (e) => ({ format: e.format, jumlah_kata: e.kata }) },
+    });
+
+    const fallback = llmSvc.simulasikanAnalisis(
+      'Proposal Tugas Akhir',
+      'Proposal Tugas Akhir\nBab I Pendahuluan\nLatar belakang masalah.\nDaftar Pustaka\nReferensi.',
+    );
+    assert.equal(fallback.overall_similarity_score, 0);
+    assert.deepEqual(fallback.flagged_passages, []);
+    assert.equal(fallback.structure_analysis['Bab I Pendahuluan'], true);
+    assert.equal(fallback.structure_analysis['Daftar Pustaka'], true);
+    assert.equal(fallback.structure_analysis['Bab III Metodologi'], false);
+
+    // Uji error koneksi ke 127.0.0.1 tidak membocorkan IP/port ke pesan klien
+    await assert.rejects(
+      () => llmSvc.panggilLLM({ system: 'test', user: 'test' }),
+      (err) => err instanceof AppError
+        && !String(err.message).includes('127.0.0.1')
+        && !String(err.message).includes(':1/v1'),
+    );
+  });
+
+  it('WB-11.3: config & aiConfigService membatasi 4 MB + menolak endpoint loopback di Vercel serta hanya izinkan PDF/DOCX', async () => {
+    const cfgVercel = loadConfig({
+      VERCEL: '1',
+      LLM_API_KEY: 'sk-test-12345678',
+      LLM_BASE_URL: 'http://127.0.0.1:20128/v1',
+    });
+    assert.deepEqual(cfgVercel.ALLOWED_EXT, ['.pdf', '.docx']);
+    assert.equal(cfgVercel.EFFECTIVE_FREE_MAX_FILE_MB, 4);
+    assert.equal(cfgVercel.EFFECTIVE_PREMIUM_MAX_FILE_MB, 4);
+    assert.equal(cfgVercel.EFFECTIVE_MAX_FILE_MB, 4);
+
+    let saved = null;
+    const mockDb = {
+      getAiConfig: () => saved,
+      hasAiConfig: () => saved !== null,
+      saveAiConfig: (c) => { saved = { ...c }; },
+    };
+    const aiSvc = createAiConfigService({ config: cfgVercel, db: mockDb });
+    assert.equal(await aiSvc.llmSiap(), false);
+
+    await assert.rejects(
+      () => aiSvc.updateKonfigAi({
+        aktif: true,
+        penyedia: 'ollama',
+        endpoint: 'http://localhost:11434/v1',
+        model: 'llama3.1',
+      }, 'admin@example.com'),
+      (err) => err instanceof AppError && err.statusCode === 400 && err.detail?.field === 'endpoint',
+    );
   });
 });

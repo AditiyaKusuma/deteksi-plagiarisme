@@ -110,7 +110,9 @@ const routes = [
     ],
   },
 
-  /* ---- Pengalihan tautan lama (multi-halaman) ke rute SPA ---- */
+  /* ---- Alias rute publik & pengalihan tautan lama (multi-halaman) ke rute SPA ---- */
+  { path: '/premium', redirect: '/langganan' },
+  { path: '/pricing', redirect: '/langganan' },
   { path: '/index.html', redirect: '/' },
   { path: '/upload.html', redirect: '/upload' },
   { path: '/riwayat.html', redirect: '/riwayat' },

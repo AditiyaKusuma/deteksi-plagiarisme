@@ -124,17 +124,43 @@ function createPaymentService({ config, db, aiConfigService }) {
     }
   }
 
-  function upsertRehydratedTransaction(txData) {
-    const existing = db.findTransactionById(txData.id);
+  /**
+   * Menyelaraskan batas ukuran berkas & label fitur paket saat berjalan di Vercel Serverless
+   * (batas payload ~4.5 MB -> aman 4 MB) tanpa mengubah data asli di database.
+   */
+  function normalizePlanForRuntime(plan) {
+    if (!plan) return null;
+    if (!config.IS_VERCEL) return plan;
+    const effectiveCap = config.EFFECTIVE_MAX_FILE_MB || config.VERCEL_MAX_FILE_MB || 4;
+    const effectiveMb = Math.min(Number(plan.maks_ukuran_mb) || effectiveCap, effectiveCap);
+    const fitur = Array.isArray(plan.fitur)
+      ? plan.fitur.map((f) => String(f).replace(
+          /Ukuran berkas maksimal\s+\d+\s*MB/gi,
+          `Ukuran berkas maksimal ${effectiveMb} MB`,
+        ))
+      : [];
+    return {
+      ...plan,
+      maks_ukuran_mb: effectiveMb,
+      fitur,
+    };
+  }
+
+  function normalizePlansForRuntime(plans) {
+    return Array.isArray(plans) ? plans.map(normalizePlanForRuntime) : [];
+  }
+
+  async function upsertRehydratedTransaction(txData) {
+    const existing = await db.findTransactionById(txData.id);
     if (existing) return existing;
     try {
-      return db.createTransaction(txData);
+      return await db.createTransaction(txData);
     } catch {
       return db.findTransactionById(txData.id);
     }
   }
 
-  function rehydrateFromProof(txId, txProof, actorUser = null) {
+  async function rehydrateFromProof(txId, txProof, actorUser = null) {
     if (!txProof) return null;
     const parsed = verifyTransactionProof(txProof);
     if (!parsed || parsed.id !== txId || parsed.metode !== 'midtrans') return null;
@@ -143,12 +169,12 @@ function createPaymentService({ config, db, aiConfigService }) {
       throw new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.');
     }
 
-    const owner = db.findUserById(parsed.user_id);
-    const plan = db.findPlanByKode(String(parsed.paket_kode).trim().toLowerCase());
+    const owner = await db.findUserById(parsed.user_id);
+    const plan = await db.findPlanByKode(String(parsed.paket_kode).trim().toLowerCase());
     if (!owner || !plan) return null;
 
     const nowIso = new Date().toISOString();
-    const expiryHours = getEffectivePaymentSettings().expiry_hours;
+    const expiryHours = (await getEffectivePaymentSettings()).expiry_hours;
     const fallbackExpiry = new Date(Date.now() + expiryHours * 3600 * 1000).toISOString();
 
     return upsertRehydratedTransaction({
@@ -168,7 +194,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     });
   }
 
-  function rehydrateFromMidtransPayload(orderId, payload, actorUser = null) {
+  async function rehydrateFromMidtransPayload(orderId, payload, actorUser = null) {
     const ownerId = String(payload?.custom_field1 || '').trim();
     const paketKode = String(payload?.custom_field2 || '').trim().toLowerCase();
     const metaSig = String(payload?.custom_field3 || '').trim();
@@ -178,8 +204,8 @@ function createPaymentService({ config, db, aiConfigService }) {
       throw new AppError(403, 'Akses ditolak: transaksi ini milik akun lain.');
     }
 
-    const owner = db.findUserById(ownerId);
-    const plan = db.findPlanByKode(paketKode);
+    const owner = await db.findUserById(ownerId);
+    const plan = await db.findPlanByKode(paketKode);
     if (!owner || !plan) return null;
 
     const gross = Math.round(Number(payload?.gross_amount));
@@ -196,7 +222,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     if (!sigValid) return null;
 
     const nowIso = new Date().toISOString();
-    const expiryHours = getEffectivePaymentSettings().expiry_hours;
+    const expiryHours = (await getEffectivePaymentSettings()).expiry_hours;
     const fallbackExpiry = new Date(Date.now() + expiryHours * 3600 * 1000).toISOString();
 
     return upsertRehydratedTransaction({
@@ -214,13 +240,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     });
   }
 
-  /**
-   * Menandai otomatis transaksi berstatus 'pending' (yang belum punya bukti bayar)
-   * menjadi 'expired' apabila melewati kadaluarsa_pada.
-   * Transaksi 'waiting_verification' sengaja tidak di-expire agar bukti yang sudah
-   * diunggah pengguna tetap aman menunggu verifikasi Administrator.
-   */
-  function expireOverdueTransactions({ sekarang = new Date(), userId = null, txId = null } = {}) {
+  async function expireOverdueTransactions({ sekarang = new Date(), userId = null, txId = null } = {}) {
     const waktu = sekarang instanceof Date ? sekarang : new Date(sekarang);
     const nowIso = Number.isNaN(waktu.getTime()) ? new Date().toISOString() : waktu.toISOString();
     return db.expireOverdueTransactions({ nowIso, userId, txId });
@@ -234,8 +254,8 @@ function createPaymentService({ config, db, aiConfigService }) {
     return !Number.isNaN(berakhir.getTime()) && berakhir.getTime() > sekarang.getTime();
   }
 
-  function getEffectivePaymentSettings() {
-    const stored = typeof db.getPaymentSettings === 'function' ? db.getPaymentSettings() : null;
+  async function getEffectivePaymentSettings() {
+    const stored = typeof db.getPaymentSettings === 'function' ? await db.getPaymentSettings() : null;
     return {
       manual_aktif: stored ? stored.manual_aktif !== false : config.PAYMENT_MANUAL_ENABLED,
       bank_name: (stored && stored.bank_name) || config.PAYMENT_BANK_NAME,
@@ -249,9 +269,9 @@ function createPaymentService({ config, db, aiConfigService }) {
     };
   }
 
-  function getPublicPaymentConfig() {
+  async function getPublicPaymentConfig() {
     const aktifMidtrans = midtransSiap();
-    const s = getEffectivePaymentSettings();
+    const s = await getEffectivePaymentSettings();
     return {
       midtrans_aktif: aktifMidtrans,
       midtrans_is_production: config.MIDTRANS_IS_PRODUCTION,
@@ -268,23 +288,29 @@ function createPaymentService({ config, db, aiConfigService }) {
     };
   }
 
-  function getSubscriptionStatus(user, sekarang = new Date()) {
+  async function getSubscriptionStatus(user, sekarang = new Date()) {
     const admin = Boolean(user && user.peran === config.PERAN_ADMIN);
     const premium = isUserPremium(user, sekarang);
     const periode = periodeBulanSekarang(sekarang);
-    const terpakai = user ? db.countQuotaUsage(user.id, periode) : 0;
+    const terpakai = user ? await db.countQuotaUsage(user.id, periode) : 0;
 
-    const freePlan = typeof db.findPlanByKode === 'function' ? db.findPlanByKode('free') : null;
-    const premPlan = typeof db.findPlanByKode === 'function' ? db.findPlanByKode('premium_bulanan') : null;
+    const freePlan = typeof db.findPlanByKode === 'function' ? await db.findPlanByKode('free') : null;
+    const premPlan = typeof db.findPlanByKode === 'function' ? await db.findPlanByKode('premium_bulanan') : null;
     const freeQuota = freePlan?.kuota_bulanan ?? config.FREE_QUOTA_PER_MONTH;
-    const freeMaxMb = freePlan?.maks_ukuran_mb ?? config.FREE_MAX_FILE_MB;
-    const premMaxMb = premPlan?.maks_ukuran_mb ?? config.PREMIUM_MAX_FILE_MB;
+    const rawFreeMaxMb = freePlan?.maks_ukuran_mb ?? config.FREE_MAX_FILE_MB;
+    const rawPremMaxMb = premPlan?.maks_ukuran_mb ?? config.PREMIUM_MAX_FILE_MB;
+
+    const runtimeCapMb = config.IS_VERCEL
+      ? (config.EFFECTIVE_MAX_FILE_MB || config.VERCEL_MAX_FILE_MB || 4)
+      : config.MAKS_UKURAN_MB;
+    const freeMaxMb = Math.min(rawFreeMaxMb, runtimeCapMb);
+    const premMaxMb = Math.min(rawPremMaxMb, runtimeCapMb);
 
     const panelMaxMb = aiConfigService
-      ? aiConfigService.konfigLlm().maksUkuranMb
-      : config.MAKS_UKURAN_MB;
+      ? (await aiConfigService.konfigLlm()).maksUkuranMb
+      : runtimeCapMb;
     const tierMaxMb = (premium || admin) ? premMaxMb : freeMaxMb;
-    const maksUkuranMb = Math.min(tierMaxMb, panelMaxMb);
+    const maksUkuranMb = Math.min(tierMaxMb, panelMaxMb, runtimeCapMb);
 
     const unlimited = premium || admin;
     const kuotaBulanan = unlimited ? null : freeQuota;
@@ -310,6 +336,8 @@ function createPaymentService({ config, db, aiConfigService }) {
       kuota_habis: kuotaHabis,
       maks_ukuran_mb: maksUkuranMb,
       tier_maks_ukuran_mb: tierMaxMb,
+      free_maks_ukuran_mb: freeMaxMb,
+      premium_maks_ukuran_mb: premMaxMb,
       unlimited,
     };
   }
@@ -321,6 +349,7 @@ function createPaymentService({ config, db, aiConfigService }) {
 
   async function requestMidtransSnap(tx, user) {
     const url = `${config.MIDTRANS_SNAP_URL}/snap/v1/transactions`;
+    const paySettings = await getEffectivePaymentSettings();
     const payload = {
       transaction_details: {
         order_id: tx.id,
@@ -340,7 +369,7 @@ function createPaymentService({ config, db, aiConfigService }) {
       },
       expiry: {
         unit: 'hour',
-        duration: getEffectivePaymentSettings().expiry_hours,
+        duration: paySettings.expiry_hours,
       },
       custom_field1: String(user.id),
       custom_field2: String(tx.paket_kode),
@@ -384,7 +413,7 @@ function createPaymentService({ config, db, aiConfigService }) {
       if (err instanceof AppError) throw err;
       throw new AppError(502,
         'Tidak dapat terhubung ke layanan Midtrans. Periksa koneksi internet atau gunakan Transfer Manual.',
-        { provider: 'midtrans', cause: err.message });
+        { provider: 'midtrans' });
     } finally {
       clearTimeout(timer);
     }
@@ -394,7 +423,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     const kode = String(paket_kode || '').trim().toLowerCase();
     const metodeNorm = String(metode || '').trim().toLowerCase();
 
-    const plan = db.findPlanByKode(kode);
+    const plan = await db.findPlanByKode(kode);
     if (!plan || !plan.aktif) {
       throw new AppError(404, `Paket langganan "${kode}" tidak ditemukan.`, { field: 'paket_kode' });
     }
@@ -413,7 +442,7 @@ function createPaymentService({ config, db, aiConfigService }) {
         + 'Silakan gunakan metode Transfer Manual.',
         { field: 'metode', midtrans_aktif: false });
     }
-    const paySettings = getEffectivePaymentSettings();
+    const paySettings = await getEffectivePaymentSettings();
     if (metodeNorm === 'manual' && !paySettings.manual_aktif) {
       throw new AppError(400, 'Metode Transfer Manual sedang dinonaktifkan oleh Administrator.', {
         field: 'metode',
@@ -421,9 +450,9 @@ function createPaymentService({ config, db, aiConfigService }) {
     }
 
     const sekarang = new Date();
-    expireOverdueTransactions({ sekarang, userId: user.id });
+    await expireOverdueTransactions({ sekarang, userId: user.id });
 
-    const pendingDuplikat = db.findActivePendingTransaction(user.id, plan.kode);
+    const pendingDuplikat = await db.findActivePendingTransaction(user.id, plan.kode);
     if (pendingDuplikat) {
       throw new AppError(
         409,
@@ -440,7 +469,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     const kadaluarsa = new Date(sekarang.getTime() + paySettings.expiry_hours * 3600 * 1000);
     const id = buatIdTransaksi(sekarang);
 
-    let tx = db.createTransaction({
+    let tx = await db.createTransaction({
       id,
       user_id: user.id,
       paket_kode: plan.kode,
@@ -457,13 +486,13 @@ function createPaymentService({ config, db, aiConfigService }) {
     if (metodeNorm === 'midtrans') {
       try {
         const snap = await requestMidtransSnap(tx, user);
-        tx = db.updateTransactionSnap(tx.id, {
+        tx = await db.updateTransactionSnap(tx.id, {
           snap_token: snap.snap_token,
           payment_url: snap.payment_url,
           updated_at: new Date().toISOString(),
         });
       } catch (err) {
-        db.updateTransactionStatus(tx.id, {
+        await db.updateTransactionStatus(tx.id, {
           status: STATUS_TX.CANCELLED,
           catatan_admin: 'Gagal membuat token Snap Midtrans.',
           updated_at: new Date().toISOString(),
@@ -476,13 +505,13 @@ function createPaymentService({ config, db, aiConfigService }) {
     return {
       transaction: { ...tx, tx_proof: txProof },
       tx_proof: txProof,
-      payment_config: getPublicPaymentConfig(),
+      payment_config: await getPublicPaymentConfig(),
     };
   }
 
-  function uploadManualProof(user, txId, file, catatan) {
-    expireOverdueTransactions({ txId });
-    const tx = db.findTransactionById(txId);
+  async function uploadManualProof(user, txId, file, catatan) {
+    await expireOverdueTransactions({ txId });
+    const tx = await db.findTransactionById(txId);
     if (!tx) {
       throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
     }
@@ -513,14 +542,34 @@ function createPaymentService({ config, db, aiConfigService }) {
         'Isi berkas bukti tidak sesuai format gambar (JPG/PNG/WEBP) atau PDF yang sah.');
     }
 
+    // Simpan juga isi biner bukti ke database blob agar tahan terhadap cold start / multi-instance Vercel.
+    if (typeof db.saveFileBlob === 'function' && (db.driver === 'postgres' || config.IS_VERCEL || file.size <= 5 * 1024 * 1024)) {
+      try {
+        const konten = await fs.promises.readFile(file.path);
+        await db.saveFileBlob({
+          kategori: 'proof',
+          nama_tersimpan: file.filename,
+          mime_type: file.mimetype,
+          ukuran_byte: file.size,
+          konten,
+        });
+      } catch (err) {
+        console.warn('[payment] Gagal menyimpan blob bukti pembayaran ke database:', err?.message || err);
+      }
+    }
+
     // Hapus bukti lama jika unggah ulang setelah ditolak
     if (tx.bukti && tx.bukti.nama_tersimpan) {
-      const jalurLama = path.join(config.PROOF_DIR, path.basename(tx.bukti.nama_tersimpan));
+      const namaLama = path.basename(tx.bukti.nama_tersimpan);
+      const jalurLama = path.join(config.PROOF_DIR, namaLama);
       fs.promises.unlink(jalurLama).catch(() => { /* abaikan */ });
+      if (typeof db.deleteFileBlob === 'function') {
+        await db.deleteFileBlob('proof', namaLama);
+      }
     }
 
     const catatanBersih = String(catatan || '').trim().slice(0, 300) || null;
-    const diperbarui = db.updateTransactionProof(tx.id, {
+    const diperbarui = await db.updateTransactionProof(tx.id, {
       status: STATUS_TX.WAITING_VERIFICATION,
       bukti_nama_asli: file.originalname,
       bukti_tersimpan: file.filename,
@@ -533,9 +582,9 @@ function createPaymentService({ config, db, aiConfigService }) {
     return diperbarui;
   }
 
-  function cancelTransaction(user, txId) {
-    expireOverdueTransactions({ txId });
-    const tx = db.findTransactionById(txId);
+  async function cancelTransaction(user, txId) {
+    await expireOverdueTransactions({ txId });
+    const tx = await db.findTransactionById(txId);
     if (!tx) {
       throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
     }
@@ -562,20 +611,20 @@ function createPaymentService({ config, db, aiConfigService }) {
    * Mengaktifkan atau memperpanjang masa aktif Premium secara atomik dan idempotent.
    * Jika transaksi sudah berstatus 'paid', tidak memperpanjang ulang.
    */
-  function activatePremiumFromTransaction(txId, {
+  async function activatePremiumFromTransaction(txId, {
     actor = 'system',
     midtransStatus = null,
     midtransType = null,
     externalId = null,
     catatanAdmin = null,
   } = {}) {
-    return db.withTransaction(() => {
-      const tx = db.findTransactionById(txId);
+    return db.withTransaction(async () => {
+      const tx = await db.findTransactionById(txId);
       if (!tx) {
         throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
       }
 
-      const pemilik = db.findUserById(tx.user_id);
+      const pemilik = await db.findUserById(tx.user_id);
       if (!pemilik) {
         throw new AppError(404, 'Akun pemilik transaksi tidak ditemukan.');
       }
@@ -591,12 +640,12 @@ function createPaymentService({ config, db, aiConfigService }) {
         : sekarang;
       const berakhirBaru = new Date(basis.getTime() + tx.durasi_hari * 24 * 3600 * 1000);
 
-      const userBaru = db.updateUserSubscription(pemilik.id, {
+      const userBaru = await db.updateUserSubscription(pemilik.id, {
         paket: config.PAKET_PREMIUM,
         premium_berakhir: berakhirBaru.toISOString(),
       });
 
-      const txBaru = db.updateTransactionStatus(tx.id, {
+      const txBaru = await db.updateTransactionStatus(tx.id, {
         status: STATUS_TX.PAID,
         midtrans_status: midtransStatus,
         midtrans_type: midtransType,
@@ -632,7 +681,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     return crypto.timingSafeEqual(bufA, bufB);
   }
 
-  function applyMidtransStatus(tx, payload, actor = 'midtrans-webhook') {
+  async function applyMidtransStatus(tx, payload, actor = 'midtrans-webhook') {
     const txStatus = String(payload?.transaction_status || '').toLowerCase();
     const fraudStatus = String(payload?.fraud_status || '').toLowerCase();
     const paymentType = payload?.payment_type ? String(payload.payment_type) : null;
@@ -660,7 +709,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     else if (txStatus === 'deny' || txStatus === 'failure') statusBaru = STATUS_TX.REJECTED;
     else if (txStatus === 'pending' || txStatus === 'capture') statusBaru = STATUS_TX.PENDING;
 
-    const updated = db.updateTransactionStatus(tx.id, {
+    const updated = await db.updateTransactionStatus(tx.id, {
       status: statusBaru,
       midtrans_status: txStatus || null,
       midtrans_type: paymentType,
@@ -670,12 +719,12 @@ function createPaymentService({ config, db, aiConfigService }) {
 
     return {
       transaction: updated,
-      user: db.findUserById(tx.user_id),
+      user: await db.findUserById(tx.user_id),
       alreadyPaid: false,
     };
   }
 
-  function handleMidtransWebhook(payload) {
+  async function handleMidtransWebhook(payload) {
     if (!config.MIDTRANS_SERVER_KEY) {
       throw new AppError(503, 'Midtrans belum dikonfigurasi pada server.');
     }
@@ -684,9 +733,9 @@ function createPaymentService({ config, db, aiConfigService }) {
     }
 
     const orderId = String(payload.order_id || '').trim();
-    let tx = db.findTransactionById(orderId);
+    let tx = await db.findTransactionById(orderId);
     if (!tx && config.IS_VERCEL) {
-      tx = rehydrateFromMidtransPayload(orderId, payload, null);
+      tx = await rehydrateFromMidtransPayload(orderId, payload, null);
     }
     if (!tx) {
       throw new AppError(404, `Transaksi Midtrans "${orderId}" tidak ditemukan.`);
@@ -723,9 +772,9 @@ function createPaymentService({ config, db, aiConfigService }) {
   }
 
   async function syncMidtransTransaction(user, txId, { txProof = null } = {}) {
-    let tx = db.findTransactionById(txId);
+    let tx = await db.findTransactionById(txId);
     if (!tx && config.IS_VERCEL) {
-      tx = rehydrateFromProof(txId, txProof, user);
+      tx = await rehydrateFromProof(txId, txProof, user);
 
       if (!tx) {
         if (!midtransSiap()) {
@@ -735,7 +784,7 @@ function createPaymentService({ config, db, aiConfigService }) {
         if (String(body.status_code) === '404') {
           throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
         }
-        tx = rehydrateFromMidtransPayload(txId, body, user);
+        tx = await rehydrateFromMidtransPayload(txId, body, user);
         if (!tx) {
           throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
         }
@@ -760,7 +809,7 @@ function createPaymentService({ config, db, aiConfigService }) {
     if (String(body.status_code) === '404') {
       return {
         transaction: tx,
-        user: db.findUserById(tx.user_id),
+        user: await db.findUserById(tx.user_id),
         alreadyPaid: false,
         message: 'Pembayaran belum dipilih/diselesaikan di popup Midtrans.',
       };
@@ -769,9 +818,9 @@ function createPaymentService({ config, db, aiConfigService }) {
     return applyMidtransStatus(tx, body, `midtrans-sync:${user.email}`);
   }
 
-  function verifyManualTransaction(adminUser, txId, { aksi, catatan }) {
-    expireOverdueTransactions({ txId });
-    const tx = db.findTransactionById(txId);
+  async function verifyManualTransaction(adminUser, txId, { aksi, catatan }) {
+    await expireOverdueTransactions({ txId });
+    const tx = await db.findTransactionById(txId);
     if (!tx) {
       throw new AppError(404, `Transaksi "${txId}" tidak ditemukan.`);
     }
@@ -798,7 +847,7 @@ function createPaymentService({ config, db, aiConfigService }) {
       });
     }
 
-    const ditolak = db.updateTransactionStatus(tx.id, {
+    const ditolak = await db.updateTransactionStatus(tx.id, {
       status: STATUS_TX.REJECTED,
       catatan_admin: catatanBersih || 'Bukti pembayaran ditolak oleh Administrator.',
       diverifikasi_oleh: adminUser.email,
@@ -806,19 +855,19 @@ function createPaymentService({ config, db, aiConfigService }) {
     });
     return {
       transaction: ditolak,
-      user: db.findUserById(tx.user_id),
+      user: await db.findUserById(tx.user_id),
       alreadyPaid: false,
     };
   }
 
-  function adminUpdateUserSubscription(adminUser, targetUserId, { paket, durasi_hari }) {
-    const target = db.findUserById(targetUserId);
+  async function adminUpdateUserSubscription(adminUser, targetUserId, { paket, durasi_hari }) {
+    const target = await db.findUserById(targetUserId);
     if (!target) {
       throw new AppError(404, `Pengguna dengan id "${targetUserId}" tidak ditemukan.`);
     }
     const rawPaket = String(paket || '').trim().toLowerCase();
     if (rawPaket === 'gratis' || rawPaket === 'free') {
-      const updated = db.updateUserSubscription(target.id, {
+      const updated = await db.updateUserSubscription(target.id, {
         paket: config.PAKET_GRATIS,
         premium_berakhir: null,
       });
@@ -842,8 +891,8 @@ function createPaymentService({ config, db, aiConfigService }) {
     throw new AppError(400, 'Field "paket" harus bernilai "Gratis" atau "Premium".', { field: 'paket' });
   }
 
-  function adminUpdatePlan(kode, body = {}) {
-    const existing = db.findPlanByKode(kode);
+  async function adminUpdatePlan(kode, body = {}) {
+    const existing = await db.findPlanByKode(kode);
     if (!existing) {
       throw new AppError(404, `Paket langganan "${kode}" tidak ditemukan.`);
     }
@@ -915,8 +964,8 @@ function createPaymentService({ config, db, aiConfigService }) {
     });
   }
 
-  function adminUpdatePaymentSettings(adminUser, body = {}) {
-    const current = getEffectivePaymentSettings();
+  async function adminUpdatePaymentSettings(adminUser, body = {}) {
+    const current = await getEffectivePaymentSettings();
     const manualAktif = body.manual_aktif !== undefined ? Boolean(body.manual_aktif) : current.manual_aktif;
     const bankName = body.bank_name !== undefined ? String(body.bank_name || '').trim() : current.bank_name;
     const bankAccount = body.bank_account !== undefined ? String(body.bank_account || '').trim() : current.bank_account;
@@ -935,7 +984,7 @@ function createPaymentService({ config, db, aiConfigService }) {
       });
     }
 
-    db.savePaymentSettings({
+    await db.savePaymentSettings({
       manual_aktif: manualAktif,
       bank_name: bankName.slice(0, 100),
       bank_account: bankAccount.slice(0, 60),
@@ -956,6 +1005,8 @@ function createPaymentService({ config, db, aiConfigService }) {
     verifyMidtransOrderMeta,
     createTransactionProof,
     verifyTransactionProof,
+    normalizePlanForRuntime,
+    normalizePlansForRuntime,
     expireOverdueTransactions,
     isUserPremium,
     getEffectivePaymentSettings,

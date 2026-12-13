@@ -19,57 +19,62 @@ function ambilTokenPermintaan(req) {
 }
 
 function createAuthMiddleware({ config, db, tokenService }) {
-  function wajibLogin(req, res, next) {
-    const token = ambilTokenPermintaan(req);
-    const payload = tokenService.bacaTokenSesi(token);
-    if (!payload) {
-      return next(new AppError(401,
-        'Akses ditolak: token sesi tidak ada atau sudah kedaluwarsa. '
-        + 'Masuk melalui POST /api/auth/login lalu kirim header '
-        + '"Authorization: Bearer <token>".'));
-    }
-
-    if (db.isTokenRevoked(hashToken(token))) {
-      return next(new AppError(401, 'Sesi sudah berakhir (logout). Silakan masuk kembali.'));
-    }
-
-    let pengguna = db.findUserById(payload.sub);
-    if (!pengguna) {
-      return next(new AppError(401, 'Akses ditolak: akun pemilik token tidak ditemukan.'));
-    }
-    if (String(pengguna.status) !== config.STATUS_AKTIF) {
-      return next(new AppError(403, 'Akses ditolak: akun ini sedang tidak aktif.'));
-    }
-    if (pengguna.token_valid_after && Number(payload.iat) < Number(pengguna.token_valid_after)) {
-      return next(new AppError(401, 'Sesi sudah tidak berlaku karena perubahan keamanan akun. Silakan masuk kembali.'));
-    }
-
-    // Di Vercel Serverless (/tmp SQLite terpisah antar-instance), pulihkan status Premium
-    // dari klaim token sesi yang telah ditandatangani server (AUTH_SECRET).
-    if (
-      config.IS_VERCEL
-      && payload.paket === config.PAKET_PREMIUM
-      && payload.premium_berakhir
-    ) {
-      const akhirToken = new Date(payload.premium_berakhir);
-      const akhirLokal = pengguna.premium_berakhir ? new Date(pengguna.premium_berakhir) : null;
-      const lokalMs = akhirLokal && !Number.isNaN(akhirLokal.getTime()) ? akhirLokal.getTime() : 0;
-      if (
-        !Number.isNaN(akhirToken.getTime())
-        && akhirToken.getTime() > Date.now()
-        && (pengguna.paket !== config.PAKET_PREMIUM || akhirToken.getTime() > lokalMs)
-      ) {
-        pengguna = db.updateUserSubscription(pengguna.id, {
-          paket: config.PAKET_PREMIUM,
-          premium_berakhir: akhirToken.toISOString(),
-        }) || pengguna;
+  async function wajibLogin(req, res, next) {
+    try {
+      const token = ambilTokenPermintaan(req);
+      const payload = tokenService.bacaTokenSesi(token);
+      if (!payload) {
+        return next(new AppError(401,
+          'Akses ditolak: token sesi tidak ada atau sudah kedaluwarsa. '
+          + 'Masuk melalui POST /api/auth/login lalu kirim header '
+          + '"Authorization: Bearer <token>".'));
       }
-    }
 
-    req.pengguna = pengguna;
-    req.sesi = payload;
-    req.token = token;
-    return next();
+      if (await db.isTokenRevoked(hashToken(token))) {
+        return next(new AppError(401, 'Sesi sudah berakhir (logout). Silakan masuk kembali.'));
+      }
+
+      let pengguna = await db.findUserById(payload.sub);
+      if (!pengguna) {
+        return next(new AppError(401, 'Akses ditolak: akun pemilik token tidak ditemukan.'));
+      }
+      if (String(pengguna.status) !== config.STATUS_AKTIF) {
+        return next(new AppError(403, 'Akses ditolak: akun ini sedang tidak aktif.'));
+      }
+      if (pengguna.token_valid_after && Number(payload.iat) < Number(pengguna.token_valid_after)) {
+        return next(new AppError(401, 'Sesi sudah tidak berlaku karena perubahan keamanan akun. Silakan masuk kembali.'));
+      }
+
+      // Hanya pada mode ephemeral-tmp (/tmp SQLite terpisah antar-instance Vercel),
+      // pulihkan status Premium dari klaim token sesi yang telah ditandatangani server (AUTH_SECRET).
+      if (
+        config.IS_VERCEL
+        && !config.STORAGE_PERSISTENT
+        && payload.paket === config.PAKET_PREMIUM
+        && payload.premium_berakhir
+      ) {
+        const akhirToken = new Date(payload.premium_berakhir);
+        const akhirLokal = pengguna.premium_berakhir ? new Date(pengguna.premium_berakhir) : null;
+        const lokalMs = akhirLokal && !Number.isNaN(akhirLokal.getTime()) ? akhirLokal.getTime() : 0;
+        if (
+          !Number.isNaN(akhirToken.getTime())
+          && akhirToken.getTime() > Date.now()
+          && (pengguna.paket !== config.PAKET_PREMIUM || akhirToken.getTime() > lokalMs)
+        ) {
+          pengguna = (await db.updateUserSubscription(pengguna.id, {
+            paket: config.PAKET_PREMIUM,
+            premium_berakhir: akhirToken.toISOString(),
+          })) || pengguna;
+        }
+      }
+
+      req.pengguna = pengguna;
+      req.sesi = payload;
+      req.token = token;
+      return next();
+    } catch (err) {
+      return next(err);
+    }
   }
 
   function wajibAdmin(req, res, next) {

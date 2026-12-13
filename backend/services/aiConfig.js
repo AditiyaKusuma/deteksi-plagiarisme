@@ -4,6 +4,26 @@ const { AppError } = require('../utils/errors');
 const { samarkanKunci } = require('../utils/security');
 const { ambilField, keAngka, batasiAngka, keBoolean } = require('../utils/helpers');
 
+function isLoopbackEndpoint(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    const host = String(parsed.hostname || '').toLowerCase();
+    return (
+      host === 'localhost'
+      || host === '127.0.0.1'
+      || host === '0.0.0.0'
+      || host === '::1'
+      || host === '[::1]'
+      || host.endsWith('.localhost')
+      || /^127\./.test(host)
+    );
+  } catch {
+    return /(?:^|\/\/|@)(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[?::1\]?)(?::|\/|$)/i.test(raw);
+  }
+}
+
 function createAiConfigService({ config, db }) {
   function konfigAiBawaan() {
     return {
@@ -26,18 +46,26 @@ function createAiConfigService({ config, db }) {
     };
   }
 
-  function muatKonfig() {
-    const tersimpan = db.getAiConfig();
+  let lastKnownThresholds = { ambangTinggi: 50, ambangSedang: 20 };
+
+  function klasifikasiDariAmbang(skor, ambangTinggi = 50, ambangSedang = 20) {
+    if (skor >= ambangTinggi) return 'Tinggi';
+    if (skor >= ambangSedang) return 'Sedang';
+    return 'Rendah';
+  }
+
+  async function muatKonfig() {
+    const tersimpan = await db.getAiConfig();
     if (!tersimpan) return { tersimpan: false, data: konfigAiBawaan() };
     return { tersimpan: true, data: { ...konfigAiBawaan(), ...tersimpan } };
   }
 
-  function panelAiTersimpan() {
-    return db.hasAiConfig();
+  async function panelAiTersimpan() {
+    return Boolean(await db.hasAiConfig());
   }
 
-  function penyediaEfektif() {
-    const { tersimpan, data } = muatKonfig();
+  async function penyediaEfektif() {
+    const { tersimpan, data } = await muatKonfig();
     const pilihan = tersimpan ? String(data.penyedia || '').toLowerCase() : '';
     if (config.PENYEDIA_AI.includes(pilihan)) {
       if (pilihan === 'gemini') return 'gemini';
@@ -47,11 +75,24 @@ function createAiConfigService({ config, db }) {
     return config.providerAktif();
   }
 
-  function konfigLlm() {
-    const { tersimpan: dariPanel, data: konfigAi } = muatKonfig();
-    const penyedia = penyediaEfektif();
+  async function konfigLlm() {
+    const { tersimpan: dariPanel, data: konfigAi } = await muatKonfig();
+    const penyedia = await penyediaEfektif();
     const penyediaPanel = dariPanel ? String(konfigAi.penyedia || '').toLowerCase() : '';
     const timeoutDetik = batasiAngka(keAngka(konfigAi.timeout, config.LLM_TIMEOUT_MS / 1000), 5, 120);
+    const endpoint = String(konfigAi.endpoint || config.LLM_BASE_URL).trim().replace(/\/+$/, '') || config.LLM_BASE_URL;
+    const ambangTinggi = batasiAngka(keAngka(konfigAi.ambangTinggi, 50), 1, 100);
+    const ambangSedang = batasiAngka(keAngka(konfigAi.ambangSedang, 20), 0, 100);
+    lastKnownThresholds = { ambangTinggi, ambangSedang };
+
+    const maksUkuranPanel = batasiAngka(
+      keAngka(konfigAi.maksUkuran, config.MAKS_UKURAN_BAWAAN_MB),
+      1,
+      config.MAKS_UKURAN_MB,
+    );
+    const maksUkuranMb = config.IS_VERCEL
+      ? Math.min(maksUkuranPanel, config.EFFECTIVE_MAX_FILE_MB || config.VERCEL_MAX_FILE_MB || 4)
+      : maksUkuranPanel;
 
     return {
       aktif: dariPanel ? konfigAi.aktif === true : true,
@@ -59,32 +100,29 @@ function createAiConfigService({ config, db }) {
       penyedia,
       butuhKunci: penyediaPanel !== 'ollama',
       model: String(konfigAi.model || config.LLM_MODEL_NAME).trim() || config.LLM_MODEL_NAME,
-      endpoint: String(konfigAi.endpoint || config.LLM_BASE_URL).trim().replace(/\/+$/, '') || config.LLM_BASE_URL,
+      endpoint,
+      endpointLoopbackDiVercel: Boolean(config.IS_VERCEL && isLoopbackEndpoint(endpoint)),
       apiKey: String(konfigAi.apiKey || '').trim() || config.LLM_API_KEY,
       suhu: batasiAngka(keAngka(konfigAi.suhu, config.LLM_TEMPERATURE), 0, 1),
       maxToken: batasiAngka(keAngka(konfigAi.maxToken, 4096), 256, 32000),
       timeoutDetik,
       timeoutMs: Math.round(timeoutDetik * 1000),
-      ambangTinggi: batasiAngka(keAngka(konfigAi.ambangTinggi, 50), 1, 100),
-      ambangSedang: batasiAngka(keAngka(konfigAi.ambangSedang, 20), 0, 100),
-      maksUkuranMb: batasiAngka(
-        keAngka(konfigAi.maksUkuran, config.MAKS_UKURAN_BAWAAN_MB),
-        1,
-        config.MAKS_UKURAN_MB,
-      ),
+      ambangTinggi,
+      ambangSedang,
+      maksUkuranMb,
       simpanRiwayat: konfigAi.simpanRiwayat !== false,
       tampilSumber: konfigAi.tampilSumber !== false,
       koreksiOtomatis: konfigAi.koreksiOtomatis === true,
     };
   }
 
-  function llmSiap() {
-    const k = konfigLlm();
-    return k.aktif && (!k.butuhKunci || k.apiKey.length > 0);
+  async function llmSiap() {
+    const k = await konfigLlm();
+    return k.aktif && !k.endpointLoopbackDiVercel && (!k.butuhKunci || k.apiKey.length > 0);
   }
 
-  function hostLLM() {
-    const endpoint = konfigLlm().endpoint;
+  async function hostLLM() {
+    const endpoint = (await konfigLlm()).endpoint;
     try {
       return new URL(endpoint).host;
     } catch {
@@ -92,15 +130,17 @@ function createAiConfigService({ config, db }) {
     }
   }
 
-  function klasifikasiIndikasi(skor) {
-    const ambang = konfigLlm();
-    if (skor >= ambang.ambangTinggi) return 'Tinggi';
-    if (skor >= ambang.ambangSedang) return 'Sedang';
-    return 'Rendah';
+  async function klasifikasiIndikasi(skor) {
+    const ambang = await konfigLlm();
+    return klasifikasiDariAmbang(skor, ambang.ambangTinggi, ambang.ambangSedang);
   }
 
-  function publikKonfigAi() {
-    const { data: konfigAi } = muatKonfig();
+  function klasifikasiIndikasiSync(skor) {
+    return klasifikasiDariAmbang(skor, lastKnownThresholds.ambangTinggi, lastKnownThresholds.ambangSedang);
+  }
+
+  async function publikKonfigAi() {
+    const { data: konfigAi } = await muatKonfig();
     return {
       aktif: konfigAi.aktif,
       penyedia: konfigAi.penyedia,
@@ -142,8 +182,8 @@ function createAiConfigService({ config, db }) {
     return keBoolean(nilai);
   }
 
-  function updateKonfigAi(body, actorEmail) {
-    const { data: saatIni } = muatKonfig();
+  async function updateKonfigAi(body, actorEmail) {
+    const { data: saatIni } = await muatKonfig();
     const baru = { ...saatIni };
 
     baru.aktif = booleanKonfig(body.aktif, baru.aktif);
@@ -174,6 +214,15 @@ function createAiConfigService({ config, db }) {
         });
       }
       baru.endpoint = endpoint.replace(/\/+$/, '');
+    }
+
+    if (config.IS_VERCEL && isLoopbackEndpoint(baru.endpoint)) {
+      throw new AppError(
+        400,
+        'Endpoint lokal (localhost/127.0.0.1) tidak dapat dijangkau dari server serverless Vercel. '
+        + 'Gunakan penyedia LLM cloud seperti Google Gemini, OpenAI, atau Groq.',
+        { field: 'endpoint' },
+      );
     }
 
     const adaApiKey = body.apiKey !== undefined || body.api_key !== undefined;
@@ -231,7 +280,11 @@ function createAiConfigService({ config, db }) {
     baru.diperbarui = new Date().toISOString();
     baru.diperbarui_oleh = actorEmail;
 
-    db.saveAiConfig(baru);
+    await db.saveAiConfig(baru);
+    lastKnownThresholds = {
+      ambangTinggi: baru.ambangTinggi,
+      ambangSedang: baru.ambangSedang,
+    };
     return publikKonfigAi();
   }
 
@@ -243,9 +296,11 @@ function createAiConfigService({ config, db }) {
     llmSiap,
     hostLLM,
     klasifikasiIndikasi,
+    klasifikasiIndikasiSync,
+    klasifikasiDariAmbang,
     publikKonfigAi,
     updateKonfigAi,
   };
 }
 
-module.exports = { createAiConfigService };
+module.exports = { createAiConfigService, isLoopbackEndpoint };

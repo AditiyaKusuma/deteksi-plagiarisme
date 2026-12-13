@@ -1,5 +1,14 @@
 'use strict';
 
+function formatDurasiTunggu(detik) {
+  const s = Math.max(Math.ceil(Number(detik) || 1), 1);
+  if (s >= 60) {
+    const menit = Math.ceil(s / 60);
+    return `${menit} menit`;
+  }
+  return `${s} detik`;
+}
+
 /**
  * Rate limiter in-memory (fixed window per kunci) tanpa dependensi luar.
  * Mencegah brute-force login, spam registrasi, dan penyalahgunaan kuota LLM.
@@ -45,10 +54,17 @@ function createRateLimiter({
 
     if (entry.count > max) {
       res.setHeader('Retry-After', String(resetSeconds));
+      const baseMsg = String(message || 'Terlalu banyak permintaan.').replace(/\s+$/, '');
+      const fullMessage = /coba lagi dalam/i.test(baseMsg)
+        ? baseMsg
+        : `${baseMsg} Coba lagi dalam ${formatDurasiTunggu(resetSeconds)}.`;
       return res.status(429).json({
         status: 'error',
-        message,
-        detail: { retry_after_seconds: resetSeconds },
+        message: fullMessage,
+        detail: {
+          retry_after_seconds: resetSeconds,
+          retry_after_label: formatDurasiTunggu(resetSeconds),
+        },
       });
     }
 

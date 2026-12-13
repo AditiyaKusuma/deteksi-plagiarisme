@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 
 const { loadConfig } = require('./config');
-const { createDatabase } = require('./db/sqlite');
+const { createDatabase } = require('./db');
 const { createTokenService } = require('./utils/security');
 const { AppError } = require('./utils/errors');
 const { createSecurityHeaders } = require('./middlewares/securityHeaders');
@@ -55,6 +55,21 @@ function createApp(configOverrides = {}) {
   const externalReferencesService = createExternalReferencesService({ config });
   const paymentService = createPaymentService({ config, db, aiConfigService });
 
+  if (process.env.NODE_ENV !== 'test' && config.IS_VERCEL) {
+    if (!config.STORAGE_PERSISTENT) {
+      console.warn(
+        '[startup] PERINGATAN: Berjalan di Vercel tanpa DATABASE_URL (mode ephemeral-tmp). '
+        + 'Hubungkan PostgreSQL gratis (Neon/Supabase) melalui DATABASE_URL agar data persisten.',
+      );
+    }
+    if (!config.AUTH_SECRET_DARI_ENV) {
+      console.warn(
+        '[startup] PERINGATAN: AUTH_SECRET belum disetel di Environment Variables Vercel; '
+        + 'sesi pengguna dapat terputus antar-instance.',
+      );
+    }
+  }
+
   function ambilIpKlien(req) {
     if (config.IS_VERCEL) {
       const vercelFwd = String(req.get?.('x-vercel-forwarded-for') || '').split(',')[0].trim();
@@ -87,7 +102,15 @@ function createApp(configOverrides = {}) {
       ).trim().toLowerCase();
       return email ? `${ip}:${email}` : ip;
     },
-    message: 'Terlalu banyak percobaan autentikasi. Tunggu beberapa menit sebelum mencoba lagi.',
+    message: 'Terlalu banyak percobaan login yang gagal.',
+  });
+
+  const registerLimiter = createRateLimiter({
+    windowMs: config.RATE_LIMIT_WINDOW_MS,
+    max: config.RATE_LIMIT_REGISTER_MAX || config.RATE_LIMIT_AUTH_MAX,
+    disabled: config.RATE_LIMIT_DISABLED,
+    keyGenerator: ambilIpKlien,
+    message: 'Terlalu banyak percobaan pendaftaran dari alamat ini.',
   });
 
   const uploadLimiter = createRateLimiter({
@@ -160,6 +183,7 @@ function createApp(configOverrides = {}) {
     authMiddleware,
     uploadMiddleware,
     authLimiter,
+    registerLimiter,
     uploadLimiter,
     aiConfigService,
     extractorService,
@@ -169,7 +193,18 @@ function createApp(configOverrides = {}) {
     paymentService,
   });
 
-  app.use('/api', apiLimiter, apiRouter);
+  async function ensureDbReady(req, res, next) {
+    res.setHeader('X-Storage-Mode', config.STORAGE_MODE);
+    try {
+      if (db.ready) await db.ready;
+      return next();
+    } catch (err) {
+      console.error('[db] Gagal menyiapkan koneksi database:', err);
+      return next(new AppError(503, 'Layanan database sedang tidak tersedia. Silakan coba lagi beberapa saat lagi.'));
+    }
+  }
+
+  app.use('/api', ensureDbReady, apiLimiter, apiRouter);
 
   /* ---- Proteksi jalur internal ---- */
   app.use((req, res, next) => {
@@ -214,6 +249,7 @@ function createApp(configOverrides = {}) {
   function cleanup() {
     apiLimiter.stop();
     authLimiter.stop();
+    registerLimiter.stop();
     uploadLimiter.stop();
     db.close();
   }

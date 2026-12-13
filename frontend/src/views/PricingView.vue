@@ -49,6 +49,7 @@ const paymentConfig = ref(null);
 const subscription = ref(null);
 const transactions = ref([]);
 const isVercel = ref(false);
+const storagePersistent = ref(true);
 const currentUserId = ref('');
 const pageAlert = ref(null);
 
@@ -152,6 +153,19 @@ const quotaPercent = computed(() => {
   );
 });
 
+const maxPremiumMb = computed(() => {
+  const fromSub = Number(subscription.value?.premium_maks_ukuran_mb);
+  if (fromSub >= 1) return fromSub;
+  const premPlan = plans.value.find((p) => p.kode !== 'free' && Number(p.maks_ukuran_mb) >= 1);
+  if (premPlan) return Number(premPlan.maks_ukuran_mb);
+  return 100;
+});
+
+const pageDescription = computed(() => (
+  `Pemeriksaan tanpa batas dan dukungan dokumen hingga ${maxPremiumMb.value} MB. `
+  + 'Bayar otomatis lewat Midtrans atau Transfer Manual dengan verifikasi Admin.'
+));
+
 async function loadData() {
   loading.value = true;
   pageAlert.value = null;
@@ -166,17 +180,20 @@ async function loadData() {
       plans.value = subRes?.plans || [];
       paymentConfig.value = subRes?.payment_config || null;
       isVercel.value = Boolean(subRes?.is_vercel);
+      storagePersistent.value = subRes?.storage_persistent !== false;
       if (subRes?.user?.id) currentUserId.value = subRes.user.id;
       transactions.value = mergeServerAndCachedTransactions(
         histRes?.data || [],
         currentUserId.value,
-        isVercel.value,
+        isVercel.value && !storagePersistent.value,
       );
       if (subRes?.user) syncSessionUser(subRes.user);
     } else {
       const planRes = await fetchPlans();
       plans.value = planRes?.plans || [];
       paymentConfig.value = planRes?.payment_config || null;
+      isVercel.value = Boolean(planRes?.is_vercel);
+      storagePersistent.value = planRes?.storage_persistent !== false;
       subscription.value = null;
       transactions.value = [];
     }
@@ -318,7 +335,7 @@ async function submitCheckout() {
     });
     const txProof = res?.tx_proof || res?.transaction?.tx_proof || null;
     activeTx.value = res?.transaction ? { ...res.transaction, tx_proof: txProof } : null;
-    if (activeTx.value?.metode === 'midtrans') {
+    if (activeTx.value?.metode === 'midtrans' && isVercel.value && !storagePersistent.value) {
       rememberMidtransTx(currentUserId.value || activeTx.value.user_id, activeTx.value, txProof);
     }
     if (res?.payment_config) paymentConfig.value = res.payment_config;
@@ -389,7 +406,9 @@ async function handleSyncMidtrans(tx) {
     const res = await syncPaymentStatus(tx.id, txProof);
     if (res?.user) syncSessionUser(res.user);
     if (res?.transaction) {
-      rememberMidtransTx(currentUserId.value || res.transaction.user_id, res.transaction, txProof);
+      if (isVercel.value && !storagePersistent.value) {
+        rememberMidtransTx(currentUserId.value || res.transaction.user_id, res.transaction, txProof);
+      }
       if (activeTx.value?.id === tx.id) {
         activeTx.value = { ...res.transaction, tx_proof: txProof };
       }
@@ -497,7 +516,7 @@ onBeforeUnmount(revokePreview);
     <PageHeader
       eyebrow="Langganan & Pembayaran"
       title="Paket Premium Deteksi Plagiarisme"
-      description="Pemeriksaan tanpa batas dan dukungan dokumen hingga 100 MB. Bayar otomatis lewat Midtrans atau Transfer Manual dengan verifikasi Admin."
+      :description="pageDescription"
     >
       <template #actions>
         <button
@@ -607,8 +626,10 @@ onBeforeUnmount(revokePreview);
               </p>
               <p class="mt-1 text-xs text-slate-500">
                 {{ subscription.is_premium || subscription.is_admin
-                  ? 'Batas maksimum penuh untuk dokumen besar.'
-                  : 'Upgrade ke Premium untuk batas hingga 100 MB.' }}
+                  ? 'Batas maksimum aktif untuk akunmu saat ini.'
+                  : maxPremiumMb > subscription.maks_ukuran_mb
+                    ? `Upgrade ke Premium untuk batas hingga ${maxPremiumMb} MB.`
+                    : 'Upgrade ke Premium untuk pemeriksaan tanpa batas setiap bulan.' }}
               </p>
             </div>
           </div>

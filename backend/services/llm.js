@@ -8,10 +8,36 @@ const PROMPT_SISTEM_INTI = 'Anda adalah sistem penguji orisinalitas dokumen akad
   + 'mengidentifikasi indikasi kemiripan/plagiarisme, memeriksa kelengkapan struktur bab, '
   + 'dan mengembalikan keluaran STRICTLY dalam format JSON tanpa teks tambahan di luar JSON.';
 
-const CONTOH_KUTIPAN = {
-  text: 'Pengembangan aplikasi deteksi plagiarisme menggunakan kecerdasan buatan berbasis Large Language Model...',
-  similarity_percentage: 85,
-  source_reference: "Repository TA 2024 - 'Deteksi Plagiat Teks Menggunakan LLM'",
+const POLA_STRUKTUR_HEURISTIK = {
+  'Cover / Halaman Judul': [
+    /\b(?:proposal\s+tugas\s+akhir|laporan\s+tugas\s+akhir|skripsi|tugas\s+akhir|halaman\s+judul|disusun\s+oleh|program\s+studi|fakultas)\b/i,
+  ],
+  Abstrak: [
+    /(?:^|\n|\.\s+)[ \t]*(?:abstrak|abstract|intisari)\b/i,
+  ],
+  'Bab I Pendahuluan': [
+    /\bbab\s*(?:i|1)\b/i,
+    /(?:^|\n|\.\s+)[ \t]*(?:bab\s*(?:i|1)\s*[:.-]?\s*)?pendahuluan\b/i,
+  ],
+  'Bab II Tinjauan Pustaka': [
+    /\bbab\s*(?:ii|2)\b/i,
+    /\b(?:tinjauan\s+pustaka|landasan\s+teori|kajian\s+pustaka)\b/i,
+  ],
+  'Bab III Metodologi': [
+    /\bbab\s*(?:iii|3)\b/i,
+    /\b(?:metodologi(?:\s+penelitian)?|metode\s+penelitian)\b/i,
+  ],
+  'Bab IV Hasil dan Pembahasan': [
+    /\bbab\s*(?:iv|4)\b/i,
+    /\b(?:hasil\s+dan\s+pembahasan|hasil\s+penelitian|implementasi\s+dan\s+pengujian)\b/i,
+  ],
+  'Bab V Kesimpulan dan Saran': [
+    /\bbab\s*(?:v|5)\b/i,
+    /\b(?:kesimpulan\s+dan\s+saran|simpulan\s+dan\s+saran|kesimpulan|penutup)\b/i,
+  ],
+  'Daftar Pustaka': [
+    /\b(?:daftar\s+pustaka|daftar\s+referensi|bibliography|references)\b/i,
+  ],
 };
 
 function createLlmService({ config, aiConfigService, extractorService }) {
@@ -20,6 +46,18 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       return config.strukturUntukJenis(jenisDokumen);
     }
     return Array.isArray(config.STRUKTUR_DOKUMEN) ? [...config.STRUKTUR_DOKUMEN] : [];
+  }
+
+  function klasifikasiSkor(skor, konfig = null) {
+    if (konfig && typeof aiConfigService.klasifikasiDariAmbang === 'function') {
+      return aiConfigService.klasifikasiDariAmbang(skor, konfig.ambangTinggi, konfig.ambangSedang);
+    }
+    if (typeof aiConfigService.klasifikasiIndikasiSync === 'function') {
+      return aiConfigService.klasifikasiIndikasiSync(skor);
+    }
+    if (skor >= 50) return 'Tinggi';
+    if (skor >= 20) return 'Sedang';
+    return 'Rendah';
   }
 
   function skemaKeluaranUntuk(jenisDokumen) {
@@ -59,8 +97,9 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     return /\/messages$/i.test(k.endpoint) ? k.endpoint : `${k.endpoint}/messages`;
   }
 
-  function promptSistem(jenisDokumen = 'Proposal Tugas Akhir', opsiFilter = {}) {
-    const k = aiConfigService.konfigLlm();
+  function promptSistem(jenisDokumen = 'Proposal Tugas Akhir', opsiFilter = {}, konfig = null) {
+    const ambangSedang = konfig?.ambangSedang ?? 20;
+    const ambangTinggi = konfig?.ambangTinggi ?? 50;
     const aturanTambahan = [];
     if (opsiFilter.abaikanDaftarPustaka) {
       aturanTambahan.push(
@@ -84,9 +123,9 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       'ATURAN',
       '- Balas HANYA satu objek JSON valid: tanpa penjelasan, tanpa markdown, tanpa pagar kode.',
       '- overall_similarity_score: bilangan 0-100 (persentase kemiripan keseluruhan).',
-      `- classification_level: "Rendah" bila skor < ${k.ambangSedang}, `
-        + `"Sedang" bila ${k.ambangSedang}-${k.ambangTinggi - 1}, `
-        + `"Tinggi" bila >= ${k.ambangTinggi}.`,
+      `- classification_level: "Rendah" bila skor < ${ambangSedang}, `
+        + `"Sedang" bila ${ambangSedang}-${ambangTinggi - 1}, `
+        + `"Tinggi" bila >= ${ambangTinggi}.`,
       '- structure_analysis: bernilai boolean; true hanya bila bagian itu benar-benar ada di dokumen.',
       '- flagged_passages: maksimal 10 temuan, diurutkan dari persentase terbesar.',
       '- Isi "text" dengan kutipan PERSIS dari dokumen, bukan karangan (maksimal 300 karakter).',
@@ -96,9 +135,9 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     ].join('\n');
   }
 
-  function susunPromptAnalisis(meta, teks, infoPanjang, opsiFilter = {}) {
+  function susunPromptAnalisis(meta, teks, infoPanjang, opsiFilter = {}, konfig = null) {
     return {
-      system: promptSistem(meta.jenis_dokumen, opsiFilter),
+      system: promptSistem(meta.jenis_dokumen, opsiFilter, konfig),
       user: [
         'DATA DOKUMEN',
         `- NIM            : ${meta.nim}`,
@@ -134,29 +173,27 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  function ringkasGalatLLM(teksRespons) {
-    try {
-      const data = JSON.parse(teksRespons);
-      const pesan = data && data.error && (data.error.message || data.error.type);
-      if (pesan) return `Pesan penyedia: ${String(pesan).slice(0, 300)}`;
-    } catch { /* bukan JSON */ }
-    const potongan = String(teksRespons || '').trim().slice(0, 300);
-    return potongan ? `Respons: ${potongan}` : '';
-  }
-
   function galatDariPenyedia(status, teksRespons) {
-    const saran = (status === 401 || status === 403)
-      ? ' Periksa kembali kunci API pada panel "Pengaturan AI" atau LLM_API_KEY pada berkas .env.'
-      : '';
+    // Log detail respons penyedia hanya di sisi server, jangan bocorkan ke klien.
+    console.error(`[llm] Penyedia menolak permintaan (HTTP ${status}):`, String(teksRespons || '').slice(0, 500));
+    let pesanAman;
+    if (status === 401 || status === 403) {
+      pesanAman = 'Autentikasi layanan AI ditolak oleh penyedia. Hubungi Administrator untuk memeriksa kunci API.';
+    } else if (status === 429) {
+      pesanAman = 'Layanan AI sedang mencapai batas permintaan. Silakan coba lagi beberapa saat lagi.';
+    } else if (status === 400) {
+      pesanAman = 'Permintaan analisis tidak diterima oleh layanan AI. Silakan coba lagi.';
+    } else {
+      pesanAman = 'Layanan analisis AI gagal memproses dokumen. Silakan coba lagi beberapa saat lagi.';
+    }
     return new AppError(
       status === 400 ? 400 : 502,
-      `Layanan LLM menolak permintaan (HTTP ${status}).${saran} ${ringkasGalatLLM(teksRespons)}`,
+      pesanAman,
       { status_llm: status },
     );
   }
 
-  async function panggilApiOpenAI(prompt, pakaiJsonMode, signal) {
-    const k = aiConfigService.konfigLlm();
+  async function panggilApiOpenAI(prompt, pakaiJsonMode, signal, k) {
     const muatan = {
       model: k.model,
       messages: [
@@ -186,15 +223,14 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     try {
       data = JSON.parse(isiRespons);
     } catch {
-      throw new AppError(502, 'Respons LLM bukan JSON yang valid.');
+      throw new AppError(502, 'Respons layanan AI tidak valid.');
     }
 
     const isi = data && data.choices && data.choices[0]
       && data.choices[0].message && data.choices[0].message.content;
 
     if (!isi || !String(isi).trim()) {
-      throw new AppError(502,
-        'Respons LLM tidak memuat isi analisis (choices[0].message.content kosong).');
+      throw new AppError(502, 'Respons layanan AI tidak memuat isi analisis.');
     }
 
     return {
@@ -204,8 +240,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  async function panggilApiGemini(prompt, pakaiJsonMode, signal) {
-    const k = aiConfigService.konfigLlm();
+  async function panggilApiGemini(prompt, pakaiJsonMode, signal, k) {
     const generationConfig = {
       temperature: k.suhu,
       maxOutputTokens: k.maxToken,
@@ -234,7 +269,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     try {
       data = JSON.parse(isiRespons);
     } catch {
-      throw new AppError(502, 'Respons Gemini bukan JSON yang valid.');
+      throw new AppError(502, 'Respons layanan AI tidak valid.');
     }
 
     const kandidat = data && Array.isArray(data.candidates) ? data.candidates[0] : null;
@@ -244,9 +279,9 @@ function createLlmService({ config, aiConfigService, extractorService }) {
 
     if (!isi) {
       const blokir = data && data.promptFeedback && data.promptFeedback.blockReason
-        ? ` Permintaan diblokir oleh Gemini (${data.promptFeedback.blockReason}).`
+        ? ' Permintaan diblokir oleh filter keamanan penyedia AI.'
         : '';
-      throw new AppError(502, `Respons Gemini tidak memuat isi analisis.${blokir}`, {
+      throw new AppError(502, `Respons layanan AI tidak memuat isi analisis.${blokir}`, {
         finish_reason: (kandidat && kandidat.finishReason) || null,
       });
     }
@@ -260,8 +295,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     return { isi, model: data.modelVersion || k.model, penggunaan };
   }
 
-  async function panggilApiAnthropic(prompt, signal) {
-    const k = aiConfigService.konfigLlm();
+  async function panggilApiAnthropic(prompt, signal, k) {
     const res = await fetch(alamatAnthropic(k), {
       method: 'POST',
       headers: {
@@ -287,13 +321,13 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     try {
       data = JSON.parse(isiRespons);
     } catch {
-      throw new AppError(502, 'Respons Anthropic bukan JSON yang valid.');
+      throw new AppError(502, 'Respons layanan AI tidak valid.');
     }
 
     const blok = Array.isArray(data.content) ? data.content : [];
     const isi = blok.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('').trim();
     if (!isi) {
-      throw new AppError(502, 'Respons Anthropic tidak memuat isi analisis.');
+      throw new AppError(502, 'Respons layanan AI tidak memuat isi analisis.');
     }
 
     const penggunaan = data.usage ? {
@@ -305,31 +339,37 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     return { isi, model: data.model || k.model, penggunaan };
   }
 
-  async function kirimPermintaanLLM(prompt, pakaiJsonMode) {
-    const k = aiConfigService.konfigLlm();
+  async function kirimPermintaanLLM(prompt, pakaiJsonMode, konfig = null) {
+    const k = konfig || (await aiConfigService.konfigLlm());
     const pengendali = new AbortController();
     const pewaktu = setTimeout(() => pengendali.abort(), k.timeoutMs);
 
     try {
       if (k.penyedia === 'gemini') {
-        return await panggilApiGemini(prompt, pakaiJsonMode, pengendali.signal);
+        return await panggilApiGemini(prompt, pakaiJsonMode, pengendali.signal, k);
       }
       if (k.penyedia === 'anthropic') {
-        return await panggilApiAnthropic(prompt, pengendali.signal);
+        return await panggilApiAnthropic(prompt, pengendali.signal, k);
       }
-      return await panggilApiOpenAI(prompt, pakaiJsonMode, pengendali.signal);
+      return await panggilApiOpenAI(prompt, pakaiJsonMode, pengendali.signal, k);
     } catch (err) {
       if (err instanceof AppError) throw err;
       if (err.name === 'AbortError') {
-        throw new AppError(504, `Panggilan API LLM melebihi batas waktu ${k.timeoutMs} ms.`);
+        console.error(`[llm] Timeout menghubungi layanan LLM (${k.timeoutMs} ms) di ${k.endpoint}.`);
+        throw new AppError(504, 'Permintaan ke layanan analisis AI melebihi batas waktu. Silakan coba lagi.');
       }
-      throw new AppError(502, `Gagal menghubungi layanan LLM di ${k.endpoint} (${err.message}).`);
+      console.error(`[llm] Gagal menghubungi layanan LLM di ${k.endpoint}:`, err?.message || err);
+      throw new AppError(
+        502,
+        'Layanan analisis AI sedang tidak dapat dihubungi. Silakan coba lagi beberapa saat lagi atau hubungi Administrator.',
+      );
     } finally {
       clearTimeout(pewaktu);
     }
   }
 
-  async function panggilLLM(prompt) {
+  async function panggilLLM(prompt, konfig = null) {
+    const k = konfig || (await aiConfigService.konfigLlm());
     let pakaiJsonMode = config.LLM_JSON_MODE !== 'off';
     const bolehUlang = config.LLM_JSON_MODE === 'auto';
     let percobaan = 0;
@@ -338,7 +378,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     for (;;) {
       percobaan += 1;
       try {
-        const keluaran = await kirimPermintaanLLM(prompt, pakaiJsonMode);
+        const keluaran = await kirimPermintaanLLM(prompt, pakaiJsonMode, k);
         return { ...keluaran, json_mode: pakaiJsonMode, percobaan };
       } catch (err) {
         if (err instanceof AppError && err.statusCode === 400 && bolehUlang && pakaiJsonMode) {
@@ -366,7 +406,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
 
   function uraiKeluaranLLM(teks) {
     let isi = String(teks || '').trim();
-    if (!isi) throw new AppError(502, 'Keluaran LLM kosong.');
+    if (!isi) throw new AppError(502, 'Keluaran layanan AI kosong.');
 
     const pagar = isi.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (pagar) isi = pagar[1].trim();
@@ -383,14 +423,12 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       } catch { /* gagal */ }
     }
 
-    throw new AppError(502, 'Keluaran LLM tidak dapat dibaca sebagai JSON terstruktur.', {
-      cuplikan: isi.slice(0, 300),
-    });
+    throw new AppError(502, 'Keluaran layanan AI tidak dapat dibaca sebagai JSON terstruktur.');
   }
 
-  function normalisasiHasilLLM(mentah, jenisDokumen = 'Proposal Tugas Akhir') {
+  function normalisasiHasilLLM(mentah, jenisDokumen = 'Proposal Tugas Akhir', konfig = null) {
     if (!mentah || typeof mentah !== 'object' || Array.isArray(mentah)) {
-      throw new AppError(502, 'Keluaran LLM bukan objek JSON.');
+      throw new AppError(502, 'Keluaran layanan AI bukan objek JSON.');
     }
 
     const nilaiSkor = mentah.overall_similarity_score !== undefined
@@ -398,13 +436,13 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       : (mentah.skor !== undefined ? mentah.skor : mentah.similarity_score);
     const skor = batasiAngka(keAngka(nilaiSkor), 0, 100);
     if (!Number.isFinite(skor)) {
-      throw new AppError(502, 'Keluaran LLM tidak memuat "overall_similarity_score" berupa angka.');
+      throw new AppError(502, 'Keluaran layanan AI tidak memuat "overall_similarity_score" berupa angka.');
     }
 
     const labelKlasifikasi = String(mentah.classification_level || mentah.klasifikasi || '')
       .trim().toLowerCase();
     const klasifikasi = ['Rendah', 'Sedang', 'Tinggi']
-      .find((k) => k.toLowerCase() === labelKlasifikasi) || aiConfigService.klasifikasiIndikasi(skor);
+      .find((k) => k.toLowerCase() === labelKlasifikasi) || klasifikasiSkor(skor, konfig);
 
     const mentahStruktur = mentah.structure_analysis || mentah.struktur || {};
     const petaStruktur = new Map();
@@ -504,7 +542,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  function gabungHasilBagian(daftar, jenisDokumen = 'Proposal Tugas Akhir') {
+  function gabungHasilBagian(daftar, jenisDokumen = 'Proposal Tugas Akhir', konfig = null) {
     if (!daftar.length) {
       throw new AppError(502, 'Analisis bertahap tidak menghasilkan keluaran.');
     }
@@ -536,14 +574,28 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     return {
       status: 'success',
       overall_similarity_score: skor,
-      classification_level: aiConfigService.klasifikasiIndikasi(skor),
+      classification_level: klasifikasiSkor(skor, konfig),
       structure_analysis,
       flagged_passages: temuan.slice(0, 10),
     };
   }
 
+  function deteksiStrukturHeuristik(teks, jenisDokumen = 'Proposal Tugas Akhir') {
+    const daftar = daftarStruktur(jenisDokumen);
+    const isi = String(teks || '').replace(/\r\n?/g, '\n');
+    const structure_analysis = {};
+
+    daftar.forEach((bagian) => {
+      const polaList = POLA_STRUKTUR_HEURISTIK[bagian] || [];
+      const terdeteksi = polaList.some((re) => re.test(isi));
+      structure_analysis[bagian] = terdeteksi;
+    });
+
+    return structure_analysis;
+  }
+
   async function analisisDenganLLM(meta, ekstraksi, opsiFilter = {}, onProgress = null) {
-    const k = aiConfigService.konfigLlm();
+    const k = await aiConfigService.konfigLlm();
     const mulai = Date.now();
     const jenisDokumen = meta.jenis_dokumen || 'Proposal Tugas Akhir';
 
@@ -570,7 +622,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
 
     for (const b of rencana) {
       if (typeof onProgress === 'function') {
-        onProgress({
+        await onProgress({
           status: 'analyzing',
           tahap: 'analyzing',
           bagian_saat_ini: b.nomor,
@@ -585,9 +637,9 @@ function createLlmService({ config, aiConfigService, extractorService }) {
         dipotong: Boolean(b.dipotong),
         totalKata: ekstraksi.kata,
         bagian: pecahan ? { nomor: b.nomor, jumlah: rencana.length } : null,
-      }, opsiFilter);
+      }, opsiFilter, k);
 
-      let balasan = await panggilLLM(prompt);
+      let balasan = await panggilLLM(prompt, k);
       percobaan += balasan.percobaan;
       modelTerakhir = balasan.model || modelTerakhir;
       jsonModeAktif = balasan.json_mode;
@@ -611,7 +663,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
             + 'Kirim ulang HANYA satu objek JSON yang memuat SEMUA kunci pada skema, '
             + 'dengan nama kunci persis seperti skema. Bila memang tidak ada indikasi '
             + 'kemiripan, kirim flagged_passages sebagai array kosong.',
-        });
+        }, k);
         percobaan += balasan.percobaan;
         modelTerakhir = balasan.model || modelTerakhir;
         jsonModeAktif = balasan.json_mode;
@@ -628,10 +680,10 @@ function createLlmService({ config, aiConfigService, extractorService }) {
         token.total += Number(balasan.penggunaan.total_tokens) || 0;
       }
 
-      hasilBagian.push({ hasil: normalisasiHasilLLM(mentah, jenisDokumen), kata: b.kata });
+      hasilBagian.push({ hasil: normalisasiHasilLLM(mentah, jenisDokumen, k), kata: b.kata });
     }
 
-    const hasil = gabungHasilBagian(hasilBagian, jenisDokumen);
+    const hasil = gabungHasilBagian(hasilBagian, jenisDokumen, k);
     const kataTerkirim = rencana.reduce((jumlah, b) => jumlah + b.kata, 0);
     const bertahap = Boolean(pecahan);
 
@@ -649,10 +701,10 @@ function createLlmService({ config, aiConfigService, extractorService }) {
       hasil,
       info: {
         mode: 'llm',
-        label: `llm-${aiConfigService.penyediaEfektif()}-v1 (${modelTerakhir})`
+        label: `llm-${k.penyedia}-v1 (${modelTerakhir})`
           + (bertahap ? ` bertahap-${rencana.length}` : ''),
         model: modelTerakhir,
-        endpoint_host: aiConfigService.hostLLM(),
+        endpoint_host: null,
         json_mode: jsonModeAktif,
         percobaan,
         durasi_ms: Date.now() - mulai,
@@ -670,33 +722,39 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     };
   }
 
-  function simulasikanAnalisis(jenisDokumen = 'Proposal Tugas Akhir') {
-    const skor = 28;
-    const daftar = daftarStruktur(jenisDokumen);
-    const structure_analysis = {};
-    daftar.forEach((bagian, idx) => {
-      // Simulasikan mayoritas bagian terdeteksi dengan 1 bagian terakhir sebelum Daftar Pustaka belum lengkap
-      structure_analysis[bagian] = daftar.length >= 2 ? idx !== daftar.length - 2 : true;
-    });
+  /**
+   * Analisis fallback lokal tanpa data mock/fiktif:
+   * - Mendeteksi struktur bab secara heuristik dari teks dokumen nyata.
+   * - Tidak pernah menyisipkan kutipan fiktif (`flagged_passages: []`).
+   * - Skor dasar 0 (skor kemiripan nyata berasal dari pemeriksaan korpus internal).
+   */
+  function simulasikanAnalisis(jenisDokumen = 'Proposal Tugas Akhir', teksDokumen = '', konfig = null) {
+    const teksBersih = String(teksDokumen || '').trim();
+    const structure_analysis = teksBersih
+      ? deteksiStrukturHeuristik(teksBersih, jenisDokumen)
+      : (() => {
+          const daftar = daftarStruktur(jenisDokumen);
+          const hasil = {};
+          daftar.forEach((bagian) => {
+            hasil[bagian] = false;
+          });
+          return hasil;
+        })();
+
+    const skor = 0;
     return {
       status: 'success',
       overall_similarity_score: skor,
-      classification_level: aiConfigService.klasifikasiIndikasi(skor),
+      classification_level: klasifikasiSkor(skor, konfig),
       structure_analysis,
-      flagged_passages: [
-        {
-          text: CONTOH_KUTIPAN.text,
-          similarity_percentage: CONTOH_KUTIPAN.similarity_percentage,
-          source_reference: CONTOH_KUTIPAN.source_reference,
-        },
-      ],
+      flagged_passages: [],
     };
   }
 
   function infoFallback(peringatan) {
     return {
-      mode: 'simulasi-fallback',
-      label: 'simulasi-llm-v1 (fallback, mock data progress 30%)',
+      mode: 'heuristik-fallback',
+      label: 'analisis-heuristik-lokal-v1 (fallback)',
       model: null,
       endpoint_host: null,
       json_mode: null,
@@ -727,30 +785,38 @@ function createLlmService({ config, aiConfigService, extractorService }) {
   }
 
   async function analisisDokumen(meta, ekstraksi, req, opsiFilter = {}, onProgress = null) {
-    if (!aiConfigService.llmSiap()) {
-      const pesan = 'Analisis AI belum dikonfigurasi: aktifkan layanan AI dan isi kunci API '
-        + 'pada panel Admin "Pengaturan AI", atau isi LLM_API_KEY pada berkas .env.';
+    const k = await aiConfigService.konfigLlm();
+    const siap = await aiConfigService.llmSiap();
+
+    if (!siap) {
+      if (k.endpointLoopbackDiVercel) {
+        console.error(`[llm] LLM_BASE_URL menunjuk ke loopback (${k.endpoint}) pada lingkungan Vercel.`);
+      }
+      const pesanAman = k.endpointLoopbackDiVercel
+        ? 'Konfigurasi layanan AI di server belum valid untuk lingkungan cloud. Hubungi Administrator.'
+        : 'Layanan analisis AI belum dikonfigurasi pada server. Hubungi Administrator untuk mengaktifkan layanan AI.';
+
       if (!config.LLM_FALLBACK_SIMULASI) {
-        console.error(`[llm] ${pesan}`);
-        throw new AppError(500, pesan, {
-          penyedia: aiConfigService.penyediaEfektif(),
-          model: aiConfigService.konfigLlm().model,
+        console.error(`[llm] ${pesanAman}`);
+        throw new AppError(503, pesanAman, {
           llm_dikonfigurasi: false,
         });
       }
+
       if (typeof onProgress === 'function') {
-        onProgress({
+        await onProgress({
           status: 'analyzing',
           tahap: 'analyzing',
           bagian_saat_ini: 1,
           total_bagian: 1,
-          pesan_status: 'Menjalankan analisis dokumen (mode simulasi)…',
+          pesan_status: 'Menjalankan analisis struktur lokal dan korpus internal…',
         });
       }
-      console.warn(`[llm] ${pesan} -> memakai fallback simulasi (LLM_FALLBACK_SIMULASI=true).`);
+      console.warn('[llm] Layanan AI belum siap -> memakai fallback analisis heuristik lokal (LLM_FALLBACK_SIMULASI=true).');
+      const peringatanFallback = 'Layanan AI sedang tidak tersedia; hasil disusun menggunakan analisis struktur lokal dan korpus internal.';
       return {
-        analisis: lengkapiAnalisis(simulasikanAnalisis(meta.jenis_dokumen), meta, ekstraksi, req),
-        info: infoFallback(pesan),
+        analisis: lengkapiAnalisis(simulasikanAnalisis(meta.jenis_dokumen, ekstraksi.teks, k), meta, ekstraksi, req),
+        info: infoFallback(peringatanFallback),
       };
     }
 
@@ -761,21 +827,23 @@ function createLlmService({ config, aiConfigService, extractorService }) {
         info: keluaran.info,
       };
     } catch (err) {
-      const sebab = err.message || 'kesalahan tidak dikenal pada layanan LLM';
+      console.error('[llm] Analisis AI gagal:', err?.message || err);
       if (!config.LLM_FALLBACK_SIMULASI) {
-        console.error(`[llm] ${sebab}`);
-        throw new AppError(500, `Analisis AI gagal: ${sebab}`, {
-          penyedia: aiConfigService.penyediaEfektif(),
-          model: aiConfigService.konfigLlm().model,
-          status_llm: err.statusCode || null,
-          ...(err.detail ? { detail_llm: err.detail } : {}),
+        const statusOut = err instanceof AppError && [400, 502, 503, 504].includes(err.statusCode)
+          ? err.statusCode
+          : 502;
+        const pesanOut = err instanceof AppError && err.message
+          ? err.message
+          : 'Layanan analisis AI sedang mengalami gangguan. Silakan coba lagi beberapa saat lagi.';
+        throw new AppError(statusOut, pesanOut, {
+          llm_error: true,
         });
       }
-      const alasan = `analisis LLM gagal: ${sebab}`;
-      console.warn(`[llm] ${alasan} -> memakai fallback simulasi.`);
+      console.warn('[llm] Analisis LLM gagal -> memakai fallback analisis heuristik lokal.');
+      const peringatanFallback = 'Layanan AI sedang tidak tersedia; hasil disusun menggunakan analisis struktur lokal dan korpus internal.';
       return {
-        analisis: lengkapiAnalisis(simulasikanAnalisis(meta.jenis_dokumen), meta, ekstraksi, req),
-        info: infoFallback(alasan),
+        analisis: lengkapiAnalisis(simulasikanAnalisis(meta.jenis_dokumen, ekstraksi.teks, k), meta, ekstraksi, req),
+        info: infoFallback(peringatanFallback),
       };
     }
   }
@@ -787,6 +855,7 @@ function createLlmService({ config, aiConfigService, extractorService }) {
     normalisasiHasilLLM,
     bagianKurangLengkap,
     gabungHasilBagian,
+    deteksiStrukturHeuristik,
     simulasikanAnalisis,
   };
 }

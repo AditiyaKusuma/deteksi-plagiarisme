@@ -19,12 +19,13 @@ const STATUS_AKTIF    = 'Aktif';
 const STATUS_NONAKTIF = 'Nonaktif';
 
 const PENYEDIA_AI = ['openai', 'gemini', 'anthropic', 'mistral', 'ollama', 'lainnya'];
-const ALLOWED_EXT = ['.pdf', '.doc', '.docx'];
+const ALLOWED_EXT = ['.pdf', '.docx'];
 const RE_EMAIL    = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 const MAX_FILE_SIZE         = 100 * 1024 * 1024;
 const MAKS_UKURAN_MB        = 100;
 const MAKS_UKURAN_BAWAAN_MB = 100;
+const VERCEL_MAX_FILE_MB    = 4;
 const MAX_PROOF_SIZE        = 5 * 1024 * 1024;
 const ALLOWED_PROOF_EXT     = ['.jpg', '.jpeg', '.png', '.webp', '.pdf'];
 const MIN_KATA_TEREKSTRAKSI = 10;
@@ -112,6 +113,21 @@ function loadConfig(overrides = {}) {
   const PROOF_DIR = path.join(UPLOAD_DIR, 'proofs');
   const SQLITE_FILE = path.join(DATA_DIR, 'ippl.db');
 
+  // Database persisten (PostgreSQL via DATABASE_URL/POSTGRES_URL) vs SQLite lokal.
+  const DATABASE_URL = String(
+    env.DATABASE_URL || env.POSTGRES_URL || env.POSTGRES_PRISMA_URL || '',
+  ).trim();
+  const isLocalPgUrl = /^postgres(?:ql)?:\/\/[^/]*@(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\//i.test(DATABASE_URL)
+    || /sslmode=disable/i.test(DATABASE_URL);
+  const DATABASE_SSL = env.DATABASE_SSL !== undefined && String(env.DATABASE_SSL).trim() !== ''
+    ? String(env.DATABASE_SSL).trim().toLowerCase() === 'true'
+    : (Boolean(DATABASE_URL) && !isLocalPgUrl);
+  const DB_DRIVER = DATABASE_URL ? 'postgres' : 'sqlite';
+  const STORAGE_PERSISTENT = DB_DRIVER === 'postgres' || !IS_VERCEL;
+  const STORAGE_MODE = DB_DRIVER === 'postgres'
+    ? 'postgres-persistent'
+    : (IS_VERCEL ? 'ephemeral-tmp' : 'persistent-disk');
+
   // Legacy JSON paths (dipakai hanya untuk migrasi satu kali ke SQLite).
   const LEGACY_DB_FILE        = path.join(DATA_DIR, 'hasil-analisis.json');
   const LEGACY_USERS_FILE     = path.join(DATA_DIR, 'users.json');
@@ -174,11 +190,12 @@ function loadConfig(overrides = {}) {
     : true;
 
   // Rate limiting (dapat disesuaikan via env)
-  const RATE_LIMIT_DISABLED   = String(env.RATE_LIMIT_DISABLED || 'false').trim().toLowerCase() === 'true';
-  const RATE_LIMIT_WINDOW_MS  = Math.max(Number(env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000, 1000);
-  const RATE_LIMIT_AUTH_MAX   = Math.max(Number(env.RATE_LIMIT_AUTH_MAX) || 20, 1);
-  const RATE_LIMIT_UPLOAD_MAX = Math.max(Number(env.RATE_LIMIT_UPLOAD_MAX) || 15, 1);
-  const RATE_LIMIT_API_MAX    = Math.max(Number(env.RATE_LIMIT_API_MAX) || 300, 1);
+  const RATE_LIMIT_DISABLED     = String(env.RATE_LIMIT_DISABLED || 'false').trim().toLowerCase() === 'true';
+  const RATE_LIMIT_WINDOW_MS    = Math.max(Number(env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000, 1000);
+  const RATE_LIMIT_AUTH_MAX     = Math.max(Number(env.RATE_LIMIT_AUTH_MAX) || 20, 1);
+  const RATE_LIMIT_REGISTER_MAX = Math.max(Number(env.RATE_LIMIT_REGISTER_MAX) || 30, 1);
+  const RATE_LIMIT_UPLOAD_MAX   = Math.max(Number(env.RATE_LIMIT_UPLOAD_MAX) || 15, 1);
+  const RATE_LIMIT_API_MAX      = Math.max(Number(env.RATE_LIMIT_API_MAX) || 300, 1);
 
   const TRUST_PROXY = env.TRUST_PROXY !== undefined
     ? String(env.TRUST_PROXY).trim().toLowerCase() === 'true'
@@ -188,6 +205,15 @@ function loadConfig(overrides = {}) {
   const FREE_QUOTA_PER_MONTH = Math.max(Number(env.FREE_QUOTA_PER_MONTH) || 3, 1);
   const FREE_MAX_FILE_MB     = Math.min(Math.max(Number(env.FREE_MAX_FILE_MB) || 50, 1), MAKS_UKURAN_MB);
   const PREMIUM_MAX_FILE_MB  = Math.min(Math.max(Number(env.PREMIUM_MAX_FILE_MB) || 100, FREE_MAX_FILE_MB), MAKS_UKURAN_MB);
+
+  // Batas efektif unggahan: selaras dengan batas payload Vercel Serverless (~4.5 MB -> aman di 4 MB).
+  const EFFECTIVE_FREE_MAX_FILE_MB    = IS_VERCEL ? Math.min(FREE_MAX_FILE_MB, VERCEL_MAX_FILE_MB) : FREE_MAX_FILE_MB;
+  const EFFECTIVE_PREMIUM_MAX_FILE_MB = IS_VERCEL ? Math.min(PREMIUM_MAX_FILE_MB, VERCEL_MAX_FILE_MB) : PREMIUM_MAX_FILE_MB;
+  const EFFECTIVE_MAX_FILE_MB         = IS_VERCEL ? VERCEL_MAX_FILE_MB : MAKS_UKURAN_MB;
+  const EFFECTIVE_MAX_FILE_SIZE       = EFFECTIVE_MAX_FILE_MB * 1024 * 1024;
+  const EFFECTIVE_MAX_PROOF_SIZE      = IS_VERCEL
+    ? Math.min(MAX_PROOF_SIZE, VERCEL_MAX_FILE_MB * 1024 * 1024)
+    : MAX_PROOF_SIZE;
 
   const MIDTRANS_IS_PRODUCTION = String(env.MIDTRANS_IS_PRODUCTION || 'false').trim().toLowerCase() === 'true';
   const MIDTRANS_SERVER_KEY    = String(env.MIDTRANS_SERVER_KEY || '').trim();
@@ -232,6 +258,11 @@ function loadConfig(overrides = {}) {
     UPLOAD_DIR,
     PROOF_DIR,
     SQLITE_FILE,
+    DATABASE_URL,
+    DATABASE_SSL,
+    DB_DRIVER,
+    STORAGE_PERSISTENT,
+    STORAGE_MODE,
     LEGACY_DB_FILE,
     LEGACY_USERS_FILE,
     LEGACY_AI_CONFIG_FILE,
@@ -258,13 +289,20 @@ function loadConfig(overrides = {}) {
     RATE_LIMIT_DISABLED,
     RATE_LIMIT_WINDOW_MS,
     RATE_LIMIT_AUTH_MAX,
+    RATE_LIMIT_REGISTER_MAX,
     RATE_LIMIT_UPLOAD_MAX,
     RATE_LIMIT_API_MAX,
     TRUST_PROXY,
     MAX_FILE_SIZE,
     MAKS_UKURAN_MB,
     MAKS_UKURAN_BAWAAN_MB,
+    VERCEL_MAX_FILE_MB,
+    EFFECTIVE_MAX_FILE_MB,
+    EFFECTIVE_MAX_FILE_SIZE,
+    EFFECTIVE_FREE_MAX_FILE_MB,
+    EFFECTIVE_PREMIUM_MAX_FILE_MB,
     MAX_PROOF_SIZE,
+    EFFECTIVE_MAX_PROOF_SIZE,
     ALLOWED_PROOF_EXT,
     MIN_KATA_TEREKSTRAKSI,
     TARGET_KATA_BAGIAN,
@@ -321,6 +359,7 @@ module.exports = {
   MAX_FILE_SIZE,
   MAKS_UKURAN_MB,
   MAKS_UKURAN_BAWAAN_MB,
+  VERCEL_MAX_FILE_MB,
   MAX_PROOF_SIZE,
   MIN_KATA_TEREKSTRAKSI,
   TARGET_KATA_BAGIAN,
